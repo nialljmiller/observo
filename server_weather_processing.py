@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Process and plot Tempestas weather-station data v2.
+"""Process and plot dynamic Tempestas weather-station data.
 
-The canonical v2 stream stores DHT22 and BME680 temperature/humidity
-independently, a candidate equal-weight combination of each pair, BME680
-pressure/gas/altitude, and camera metadata. ``Ambient_*`` remains the current
+The stream stores a dynamic set of GPIO-identified DHT22 sensors and a BME280
+(with historical BME680 compatibility), their available-sensor combination,
+pressure/altitude, optional historical BME680 gas, and camera metadata. ``Ambient_*`` remains the current
 station-level/default value chosen by the Pi.
 
 Unavailable sensors remain unavailable: this processor never fabricates
@@ -18,8 +18,9 @@ import json
 import logging
 import os
 import shutil
+import subprocess
+import time
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
 
 import matplotlib
 matplotlib.use("Agg")
@@ -31,8 +32,31 @@ import psutil
 from PIL import Image, ImageDraw, ImageFont
 from zoneinfo import ZoneInfo
 
-from weather_forcast import WeatherForecaster
-from weather_schema import WEATHER_COLUMNS, WEATHER_NUMERIC_COLUMNS
+from plot_theme import (
+    COLORS, MODEL_COLORS, SENSOR_COLORS, add_figure_header,
+    apply_weather_plot_theme,
+)
+
+apply_weather_plot_theme()
+
+from weather_forcast import InsufficientForecastData, WeatherForecaster
+from forecast_verification import (
+    archive_candidate_forecasts,
+    generate_verification_products,
+    verify_matured_forecasts,
+)
+from storm_warning import generate_storm_warning_products
+from rain_detection import generate_rain_products
+from weather_schema import (
+    WEATHER_COLUMNS,
+    WEATHER_NUMERIC_COLUMNS,
+    WEATHER_COMMON_PREFIX,
+    WEATHER_COMMON_SUFFIX,
+    canonical_weather_columns,
+    dht_detail_columns,
+    repair_combined_sensor_values,
+    normalize_environmental_sensor_columns,
+)
 
 try:
     import bird_detection
@@ -48,20 +72,29 @@ BASE_DIR = "/media/bigdata/weather_station"
 MASTER_FILE = os.path.join(BASE_DIR, "all_data.csv")
 MASTER_FILE_JSON = os.path.join(BASE_DIR, "all_data.json")
 PREDICT_FILE = os.path.join(BASE_DIR, "predictions.csv")
-MODEL_FILE = os.path.join(BASE_DIR, "weather_model_v2_bme680.pth")
+MODEL_FILE = os.path.join(BASE_DIR, "weather_model_v4_dense_multihorizon.pkl")
+FORECAST_REPORT_FILE = os.path.join(BASE_DIR, "weather_model_v4_dense_multihorizon_report.json")
+FORECAST_LOSS_PLOT = os.path.join(BASE_DIR, "forecast_loss_plot.png")
+FORECAST_DIAGNOSTIC_PLOT = os.path.join(BASE_DIR, "forecast_diagnostic_10h.png")
+FORECAST_ARCHIVE_FILE = os.path.join(BASE_DIR, "forecast_history.csv")
+FORECAST_VERIFICATION_FILE = os.path.join(BASE_DIR, "forecast_verification.csv")
+FORECAST_METRICS_FILE = os.path.join(BASE_DIR, "forecast_verification_metrics.json")
+FORECAST_SKILL_PLOT = os.path.join(BASE_DIR, "forecast_verification_skill.png")
+FORECAST_SCATTER_PLOT = os.path.join(BASE_DIR, "forecast_verification_scatter.png")
+FORECAST_LEADERBOARD_PLOT = os.path.join(BASE_DIR, "forecast_model_leaderboard.png")
+FORECAST_COVERAGE_PLOT = os.path.join(BASE_DIR, "forecast_interval_coverage.png")
 IMAGE_DIR = os.path.join(BASE_DIR, "images")
-HOURLY_GIF = os.path.join(BASE_DIR, "hourly_timelapse.gif")
-DAILY_GIF = os.path.join(BASE_DIR, "daily_timelapse.gif")
+HOURLY_VIDEO = os.path.join(BASE_DIR, "hourly_timelapse.webm")
+DAILY_VIDEO = os.path.join(BASE_DIR, "daily_timelapse.webm")
+THERMODYNAMIC_VIDEO = os.path.join(BASE_DIR, "thermodynamic_state_space.webm")
+FFMPEG = "/usr/bin/ffmpeg"
 PI_SYSTEM_FILE = os.path.join(BASE_DIR, "all_system_data.csv")
-SERVER_STATS_FILE = os.path.join(BASE_DIR, "my_pc_stats.csv")
+SERVER_STATS_FILE = os.path.join(BASE_DIR, "cirrus_system_stats.csv")
 
 LOCAL_TZ = ZoneInfo("America/New_York")
 SMOOTH_WINDOW = "5min"
 HUMIDITY_SMOOTH_WINDOW = "5min"
 MAX_CAMERA_LUX_AGE_S = 15 * 60
-FORECAST_MIN_RESAMPLED_ROWS = 7 * 24 * 60  # one week of 1-minute data
-FORECAST_SEQUENCE_MINUTES = 360  # six hours of recent context
-FORECAST_STEPS = 60
 
 TIME_SPANS = {
     "1_month": timedelta(weeks=4),
@@ -70,6 +103,114 @@ TIME_SPANS = {
     "1_hour": timedelta(hours=1),
     "10_minutes": timedelta(minutes=10),
 }
+
+THERMODYNAMIC_VIDEO_MAX_AGE = timedelta(hours=6)
+
+
+def _stream_webm_frames(frames, output_path: str, size: tuple[int, int], fps: float) -> int:
+    """Encode fixed-size RGB PIL frames without retaining them in memory."""
+    if not os.path.exists(FFMPEG):
+        raise RuntimeError(f"System FFmpeg not found at {FFMPEG}")
+    width, height = size
+    temporary = f"{output_path}.tmp.webm"
+    command = [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+        "-r", str(fps), "-i", "-", "-an", "-c:v", "libvpx-vp9",
+        "-deadline", "realtime", "-cpu-used", "5", "-crf", "34", "-b:v", "0",
+        "-row-mt", "1", "-pix_fmt", "yuv420p", temporary,
+    ]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    count = 0
+    try:
+        for frame in frames:
+            if frame.size != size:
+                raise ValueError(f"WebM frame size {frame.size} != expected {size}")
+            process.stdin.write(frame.convert("RGB").tobytes())
+            count += 1
+        process.stdin.close()
+        stderr = process.stderr.read().decode("utf-8", errors="replace")
+        return_code = process.wait()
+        if return_code != 0:
+            raise RuntimeError(f"FFmpeg WebM encoding failed: {stderr.strip()}")
+        if count < 2:
+            raise ValueError("At least two frames are required for a timelapse")
+        os.replace(temporary, output_path)
+        return count
+    except Exception:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+        raise
+
+
+def generate_thermodynamic_state_video(data: pd.DataFrame, output_path: str) -> None:
+    """Render the last 30 days of temperature, humidity and pressure in 3-D."""
+    if os.path.exists(output_path):
+        age = datetime.now(timezone.utc) - datetime.fromtimestamp(
+            os.path.getmtime(output_path), tz=timezone.utc
+        )
+        if age < THERMODYNAMIC_VIDEO_MAX_AGE:
+            return
+
+    columns = [
+        "Timestamp", "Ambient_Temperature_C", "Ambient_Humidity_percent",
+        "Secondary_Pressure_hPa",
+    ]
+    points = data[columns].dropna().copy()
+    if points.empty:
+        raise ValueError("No complete temperature/humidity/pressure observations")
+    cutoff = points["Timestamp"].max() - pd.Timedelta(days=30)
+    points = points[points["Timestamp"] >= cutoff]
+    if len(points) < 3:
+        raise ValueError("Too few recent observations for thermodynamic state plot")
+    if len(points) > 3000:
+        indices = np.linspace(0, len(points) - 1, 3000, dtype=int)
+        points = points.iloc[indices]
+
+    temperature = points["Ambient_Temperature_C"].to_numpy()
+    humidity = points["Ambient_Humidity_percent"].to_numpy()
+    pressure = points["Secondary_Pressure_hPa"].to_numpy()
+    recency = np.linspace(0.0, 1.0, len(points))
+
+    fig = plt.figure(figsize=(9, 7), constrained_layout=True)
+    ax = fig.add_subplot(111, projection="3d")
+    scatter = ax.scatter(
+        temperature, humidity, pressure, c=recency, cmap="winter",
+        s=9, alpha=0.55, linewidths=0,
+    )
+    latest = ax.scatter(
+        [temperature[-1]], [humidity[-1]], [pressure[-1]],
+        color=COLORS["amber"], s=75, marker="*", label="Latest reading",
+    )
+    ax.set_xlabel("Temperature (°C)", labelpad=9)
+    ax.set_ylabel("Relative humidity (%)", labelpad=9)
+    ax.set_zlabel("Pressure (hPa)", labelpad=9)
+    add_figure_header(fig, "WEATHER STATE SPACE  |  LATEST 30 DAYS")
+    ax.legend(handles=[latest], loc="upper left")
+    colorbar = fig.colorbar(scatter, ax=ax, shrink=0.66, pad=0.11)
+    colorbar.set_label("Older → newer")
+
+    def rotate(frame: int):
+        ax.view_init(elev=24, azim=frame * 5)
+        return (scatter, latest)
+
+    try:
+        fig.set_dpi(100)
+        fig.set_size_inches(9, 7)
+
+        def frames():
+            for frame_number in range(72):
+                rotate(frame_number)
+                fig.canvas.draw()
+                rgba = np.asarray(fig.canvas.buffer_rgba())
+                yield Image.fromarray(rgba[:, :, :3].copy(), mode="RGB")
+
+        _stream_webm_frames(frames(), output_path, (900, 700), 12)
+    finally:
+        plt.close(fig)
 
 
 def _safe_atomic_text_write(path: str, text: str) -> None:
@@ -86,17 +227,42 @@ def load_master_data(fp: str) -> pd.DataFrame:
         raise FileNotFoundError(fp)
 
     data = pd.read_csv(fp, on_bad_lines="warn")
-    missing = [c for c in WEATHER_COLUMNS if c not in data.columns]
+    missing = [c for c in WEATHER_COMMON_PREFIX + WEATHER_COMMON_SUFFIX if c not in data.columns]
     if missing:
         raise ValueError(f"Master weather file missing canonical column(s): {missing}")
 
-    data = data[WEATHER_COLUMNS].copy()
+    columns = canonical_weather_columns(data.columns)
+    unknown = [c for c in data.columns if c not in columns]
+    if unknown:
+        logging.warning("Ignoring unknown master weather columns: %s", unknown)
+    data = data.reindex(columns=columns).copy()
     data["Timestamp"] = pd.to_datetime(data["Timestamp"], errors="coerce", utc=True)
-    for col in WEATHER_NUMERIC_COLUMNS:
+    for col in [c for c in columns if c != "Timestamp"]:
         data[col] = pd.to_numeric(data[col], errors="coerce")
+
+    data = repair_combined_sensor_values(data)
 
     data = data.dropna(subset=["Timestamp"]).sort_values("Timestamp")
     data = data.drop_duplicates(subset=["Timestamp"], keep="last").reset_index(drop=True)
+    return data
+
+
+def materialize_dht_gpio_traces(data: pd.DataFrame) -> pd.DataFrame:
+    """Create stable per-GPIO traces from discovery-order DHT slot columns."""
+    data = data.copy()
+    slots = sorted({int(c.split("_")[1]) for c in dht_detail_columns(data.columns)})
+    gpios = set()
+    for slot in slots:
+        gpio = pd.to_numeric(data[f"DHT22_{slot}_GPIO"], errors="coerce")
+        gpios.update(int(v) for v in gpio.dropna().unique() if float(v).is_integer())
+    for gpio_number in sorted(gpios):
+        for measure, suffix in (("Temperature_C", "Temperature_C"), ("Humidity_percent", "Humidity_percent")):
+            output = pd.Series(np.nan, index=data.index, dtype=float)
+            for slot in slots:
+                identity = pd.to_numeric(data[f"DHT22_{slot}_GPIO"], errors="coerce")
+                values = pd.to_numeric(data[f"DHT22_{slot}_{measure}"], errors="coerce")
+                output = output.where(~((identity == gpio_number) & values.notna()), values)
+            data[f"DHT_GPIO_{gpio_number}_{suffix}"] = output
     return data
 
 
@@ -145,25 +311,24 @@ def check_sensor_validity(df: pd.DataFrame) -> dict:
         "combined_humidity": _sensor_current(df, "Combined_Humidity_percent"),
         "dht22_temp": _sensor_current(df, "DHT22_Temperature_C"),
         "dht22_humidity": _sensor_current(df, "DHT22_Humidity_percent"),
-        "bme680_temp": _sensor_current(df, "BME680_Temperature_C"),
-        "bme680_humidity": _sensor_current(df, "BME680_Humidity_percent"),
-        "bme680_pressure": _sensor_current(df, "BME680_Pressure_hPa"),
-        "bme680_gas": _sensor_current(df, "BME680_Gas_Resistance_ohm"),
-        "bme680_altitude": _sensor_current(df, "BME680_Altitude_m"),
+        "secondary_temp": _sensor_current(df, "Secondary_Temperature_C"),
+        "secondary_humidity": _sensor_current(df, "Secondary_Humidity_percent"),
+        "secondary_pressure": _sensor_current(df, "Secondary_Pressure_hPa"),
+        "secondary_altitude": _sensor_current(df, "Secondary_Altitude_m"),
         "camera_lux": _sensor_current(
             df, "Camera_Lux", max_age="15min", window="30min", min_count=1
         ),
     }
     flags["ambient"] = flags["ambient_temp"] and flags["ambient_humidity"]
     flags["dht22"] = flags["dht22_temp"] and flags["dht22_humidity"]
-    flags["bme680"] = (
-        flags["bme680_temp"]
-        and flags["bme680_humidity"]
-        and flags["bme680_pressure"]
+    flags["secondary"] = (
+        flags["secondary_temp"]
+        and flags["secondary_humidity"]
+        and flags["secondary_pressure"]
     )
 
     for name, okay in flags.items():
-        if name in {"ambient", "dht22", "bme680"}:
+        if name in {"ambient", "dht22", "secondary"}:
             continue
         logging.info("Sensor %-20s %s", name, "available" if okay else "unavailable")
     return flags
@@ -240,8 +405,68 @@ def calculate_specific_humidity_gkg(temp_c, humidity, pressure_hpa):
     return out
 
 
+def calculate_absolute_humidity_gm3(temp_c, humidity):
+    """Absolute humidity in g/m³ from air temperature and relative humidity."""
+    t = np.asarray(temp_c, dtype=float)
+    rh = np.asarray(humidity, dtype=float)
+    out = np.full(np.broadcast(t, rh).shape, np.nan, dtype=float)
+    valid = np.isfinite(t) & np.isfinite(rh) & (rh >= 0) & (rh <= 100)
+    if np.any(valid):
+        vapor_pressure = (rh[valid] / 100.0) * 6.112 * np.exp(
+            (17.62 * t[valid]) / (243.12 + t[valid])
+        )
+        out[valid] = 216.7 * vapor_pressure / (t[valid] + 273.15)
+    return out
+
+
+def calculate_vpd_kpa(temp_c, humidity):
+    """Ambient vapor-pressure deficit in kPa."""
+    t = np.asarray(temp_c, dtype=float)
+    rh = np.asarray(humidity, dtype=float)
+    out = np.full(np.broadcast(t, rh).shape, np.nan, dtype=float)
+    valid = np.isfinite(t) & np.isfinite(rh) & (rh >= 0) & (rh <= 100)
+    if np.any(valid):
+        saturation_kpa = 0.6108 * np.exp(
+            (17.27 * t[valid]) / (t[valid] + 237.3)
+        )
+        out[valid] = saturation_kpa * (1.0 - rh[valid] / 100.0)
+    return out
+
+
+def calculate_wet_bulb_c(temp_c, humidity):
+    """Stull wet-bulb approximation in °C for ordinary surface conditions."""
+    t = np.asarray(temp_c, dtype=float)
+    rh = np.asarray(humidity, dtype=float)
+    out = np.full(np.broadcast(t, rh).shape, np.nan, dtype=float)
+    valid = np.isfinite(t) & np.isfinite(rh) & (rh >= 5) & (rh <= 99)
+    if np.any(valid):
+        tv, rv = t[valid], rh[valid]
+        out[valid] = (
+            tv * np.arctan(0.151977 * np.sqrt(rv + 8.313659))
+            + np.arctan(tv + rv)
+            - np.arctan(rv - 1.676331)
+            + 0.00391838 * rv**1.5 * np.arctan(0.023101 * rv)
+            - 4.686035
+        )
+    return out
+
+
+def _change_over_time(data, column, period):
+    """Change from the closest observation near ``period`` ago."""
+    current = data[["Timestamp", column]].copy().sort_values("Timestamp")
+    current[column] = pd.to_numeric(current[column], errors="coerce")
+    target = current[["Timestamp"]].copy()
+    target["lookup"] = target["Timestamp"] - pd.Timedelta(period)
+    past = current.rename(columns={"Timestamp": "past_time", column: "past_value"})
+    matched = pd.merge_asof(
+        target.sort_values("lookup"), past, left_on="lookup", right_on="past_time",
+        direction="nearest", tolerance=pd.Timedelta(period) * 0.20,
+    ).sort_index()
+    return current[column].to_numpy() - matched["past_value"].to_numpy()
+
+
 def derive_metrics(data: pd.DataFrame, flags: dict) -> pd.DataFrame:
-    data = data.copy()
+    data = materialize_dht_gpio_traces(data)
     data.replace([np.inf, -np.inf], np.nan, inplace=True)
 
     smooth_columns = [
@@ -254,11 +479,21 @@ def derive_metrics(data: pd.DataFrame, flags: dict) -> pd.DataFrame:
         "BME680_Temperature_C",
         "BME680_Humidity_percent",
         "BME680_Pressure_hPa",
-        "BME680_Gas_Resistance_ohm",
         "BME680_Altitude_m",
+        "BME280_Temperature_C",
+        "BME280_Humidity_percent",
+        "BME280_Pressure_hPa",
+        "BME280_Altitude_m",
+        "Secondary_Temperature_C",
+        "Secondary_Humidity_percent",
+        "Secondary_Pressure_hPa",
+        "Secondary_Altitude_m",
         "Camera_Lux",
     ]
+    smooth_columns.extend(c for c in data.columns if c.startswith("DHT_GPIO_"))
     for col in smooth_columns:
+        if col not in data.columns:
+            continue
         data[f"{col}_Smoothed"] = _time_rolling_mean(
             data,
             col,
@@ -291,8 +526,58 @@ def derive_metrics(data: pd.DataFrame, flags: dict) -> pd.DataFrame:
     data["Specific_Humidity_gkg"] = calculate_specific_humidity_gkg(
         data["Ambient_Temperature_C"].to_numpy(),
         data["Ambient_Humidity_percent"].to_numpy(),
-        data["BME680_Pressure_hPa"].to_numpy(),
+        data["Secondary_Pressure_hPa"].to_numpy(),
     )
+    data["Absolute_Humidity_gm3"] = calculate_absolute_humidity_gm3(
+        data["Ambient_Temperature_C"].to_numpy(),
+        data["Ambient_Humidity_percent"].to_numpy(),
+    )
+    data["VPD_kPa"] = calculate_vpd_kpa(
+        data["Ambient_Temperature_C"].to_numpy(),
+        data["Ambient_Humidity_percent"].to_numpy(),
+    )
+    data["Wet_Bulb_C"] = calculate_wet_bulb_c(
+        data["Ambient_Temperature_C"].to_numpy(),
+        data["Ambient_Humidity_percent"].to_numpy(),
+    )
+    data["Dew_Point_Depression_C"] = (
+        data["Ambient_Temperature_C"] - data["Dew_Point_C"]
+    )
+    data["Pressure_Change_1h_hPa"] = _change_over_time(
+        data, "Secondary_Pressure_hPa", "1h"
+    )
+    data["Pressure_Change_3h_hPa"] = _change_over_time(
+        data, "Secondary_Pressure_hPa", "3h"
+    )
+    data["Temperature_Disagreement_C"] = (
+        data["DHT22_Temperature_C"] - data["Secondary_Temperature_C"]
+    )
+    data["Humidity_Disagreement_pct"] = (
+        data["DHT22_Humidity_percent"] - data["Secondary_Humidity_percent"]
+    )
+
+    # These are transparent indicators, not meteorological forecasts: 0 low,
+    # 1 watch, 2 elevated. They intentionally depend only on station readings.
+    depression = data["Dew_Point_Depression_C"]
+    rh = data["Ambient_Humidity_percent"]
+    temp = data["Ambient_Temperature_C"]
+    data["Fog_Risk_Level"] = np.select(
+        [(depression <= 1.0) & (rh >= 95), (depression <= 2.5) & (rh >= 90)],
+        [2.0, 1.0], default=0.0,
+    )
+    data["Frost_Risk_Level"] = np.select(
+        [(temp <= 1.0) & (data["Dew_Point_C"] <= 0),
+         (temp <= 3.0) & (data["Dew_Point_C"] <= 1.0)],
+        [2.0, 1.0], default=0.0,
+    )
+    recent_lux = pd.to_numeric(data["Camera_Lux_Recent"], errors="coerce")
+    data["Daylight_State"] = np.where(
+        recent_lux.notna(), (recent_lux >= 100.0).astype(float), np.nan
+    )
+    sample_seconds = data["Timestamp"].diff().dt.total_seconds().clip(0, 600).fillna(0)
+    lit_seconds = sample_seconds.where(data["Daylight_State"] == 1.0, 0.0)
+    local_dates = data["Timestamp"].dt.tz_convert(LOCAL_TZ).dt.date
+    data["Photoperiod_Hours"] = lit_seconds.groupby(local_dates).cumsum() / 3600.0
 
     data["Dew_Point_C_Smoothed"] = _time_rolling_mean(
         data, "Dew_Point_C", SMOOTH_WINDOW
@@ -303,6 +588,12 @@ def derive_metrics(data: pd.DataFrame, flags: dict) -> pd.DataFrame:
     data["Specific_Humidity_gkg_Smoothed"] = _time_rolling_mean(
         data, "Specific_Humidity_gkg", SMOOTH_WINDOW
     )
+    for column in [
+        "Absolute_Humidity_gm3", "VPD_kPa", "Wet_Bulb_C",
+        "Dew_Point_Depression_C", "Temperature_Disagreement_C",
+        "Humidity_Disagreement_pct",
+    ]:
+        data[f"{column}_Smoothed"] = _time_rolling_mean(data, column, SMOOTH_WINDOW)
     return data
 
 
@@ -315,8 +606,8 @@ def _dead_sensor_notice(ax, text):
         ha="center",
         va="center",
         fontsize=11,
-        color="0.35",
-        bbox=dict(boxstyle="round,pad=0.4", facecolor="0.95", alpha=0.9),
+        color=COLORS["muted"],
+        bbox=dict(boxstyle="square,pad=0.4", facecolor=COLORS["panel_alt"], alpha=0.95),
     )
     ax.set_xticks([])
     ax.set_yticks([])
@@ -348,15 +639,33 @@ def _safe_set_ylim(ax, series_list, pad_frac=0.07, minimum_pad=0.2):
     ax.set_ylim(low - pad, high + pad)
 
 
+def _add_fahrenheit_axis(ax, *, difference=False):
+    """Add a linked Fahrenheit scale without duplicating plotted data."""
+    if difference:
+        to_f = lambda c: c * 9.0 / 5.0
+        to_c = lambda f: f * 5.0 / 9.0
+        label = "Temperature difference (°F)"
+    else:
+        to_f = lambda c: c * 9.0 / 5.0 + 32.0
+        to_c = lambda f: (f - 32.0) * 5.0 / 9.0
+        label = "°F"
+    fahrenheit_ax = ax.secondary_yaxis("right", functions=(to_f, to_c))
+    fahrenheit_ax.set_ylabel(label)
+    return fahrenheit_ax
+
+
 def _prepare_prediction_overlay(predict_data: pd.DataFrame, last_real_timestamp) -> pd.DataFrame:
     if predict_data is None or predict_data.empty:
-        return pd.DataFrame(columns=["Timestamp", "Predicted_Temperature"])
+        return pd.DataFrame(columns=["Timestamp", "Predicted_Temperature_C"])
     p = predict_data.copy()
     p["Timestamp"] = pd.to_datetime(p["Timestamp"], errors="coerce", utc=True)
-    p["Predicted_Temperature"] = pd.to_numeric(
-        p["Predicted_Temperature"], errors="coerce"
-    )
-    p = p.dropna(subset=["Timestamp", "Predicted_Temperature"])
+    for column in [
+        "Predicted_Temperature_C", "Temperature_Lower_C", "Temperature_Upper_C",
+        "Predicted_Humidity_percent", "Humidity_Lower_percent", "Humidity_Upper_percent",
+    ]:
+        if column in p:
+            p[column] = pd.to_numeric(p[column], errors="coerce")
+    p = p.dropna(subset=["Timestamp", "Predicted_Temperature_C"])
     p = p[p["Timestamp"] > last_real_timestamp]
     return p.sort_values("Timestamp")
 
@@ -374,33 +683,64 @@ def generate_plots(data, predict_data, output_path, title, out_of_date_flag, fla
     prediction = _prepare_prediction_overlay(
         predict_data, data["Timestamp"].iloc[-1]
     )
+    forecast_model = (
+        str(prediction["Model"].iloc[0])
+        if not prediction.empty and "Model" in prediction else ""
+    )
+    forecast_color = MODEL_COLORS.get(forecast_model, COLORS["magenta"])
+    # Preserve short-range plot scales. The 10-minute panel remains observed
+    # data only; the one-hour panel gets exactly ten forecast minutes.
+    if span <= pd.Timedelta(minutes=20):
+        prediction = prediction.iloc[0:0]
+    elif span <= pd.Timedelta(minutes=90):
+        prediction = prediction[
+            prediction["Timestamp"] <= data["Timestamp"].iloc[-1] + pd.Timedelta(minutes=10)
+        ]
+    else:
+        prediction = prediction[
+            prediction["Timestamp"] <= data["Timestamp"].iloc[-1] + pd.Timedelta(hours=5)
+        ]
 
     def has_data(column):
         return column in data.columns and pd.to_numeric(
             data[column], errors="coerce"
         ).notna().any()
 
-    fig, axs = plt.subplots(4, 2, figsize=(15, 15))
+    fig = plt.figure(figsize=(15, 11.5))
+    grid = fig.add_gridspec(3, 2)
+    axs = np.empty((3, 2), dtype=object)
+    axs[0, 0] = fig.add_subplot(grid[0, :])
+    axs[0, 1] = None
+    axs[1, 0] = fig.add_subplot(grid[1, 0])
+    axs[1, 1] = fig.add_subplot(grid[1, 1])
+    axs[2, 0] = fig.add_subplot(grid[2, 0])
+    axs[2, 1] = fig.add_subplot(grid[2, 1])
 
-    # 1. Temperature: DHT22, BME680, and their candidate combination.
+    # 1. Temperature: individual DHTs, ensemble, truthful BME-era traces, combined.
     ax = axs[0, 0]
     plotted = False
     if has_data("DHT22_Temperature_C_Smoothed"):
         ax.plot(
             data["Timestamp"], data["DHT22_Temperature_C_Smoothed"],
-            linewidth=1.6, alpha=0.85, label="DHT22",
+            linewidth=1.6, alpha=0.9, color=SENSOR_COLORS["dht_ensemble"], label="DHT22",
         )
         plotted = True
-    if has_data("BME680_Temperature_C_Smoothed"):
-        ax.plot(
-            data["Timestamp"], data["BME680_Temperature_C_Smoothed"],
-            linewidth=1.6, alpha=0.85, label="BME680",
-        )
-        plotted = True
+    for column in sorted(c for c in data.columns if c.startswith("DHT_GPIO_") and c.endswith("_Temperature_C_Smoothed")):
+        gpio = column.split("_")[2]
+        if has_data(column):
+            ax.plot(data["Timestamp"], data[column], linewidth=1.2, alpha=0.85,
+                    color=SENSOR_COLORS.get(f"dht_gpio_{gpio}", COLORS["green"]), label=f"DHT BCM GPIO {gpio}")
+            plotted = True
+    for model in ("BME280", "BME680"):
+        column = f"{model}_Temperature_C_Smoothed"
+        if has_data(column):
+            ax.plot(data["Timestamp"], data[column], linewidth=1.6, alpha=0.9,
+                    color=SENSOR_COLORS[model.lower()], label=model)
+            plotted = True
     if has_data("Combined_Temperature_C_Smoothed"):
         ax.plot(
             data["Timestamp"], data["Combined_Temperature_C_Smoothed"],
-            linewidth=2.6, label="Combined candidate",
+            linewidth=2.6, color=SENSOR_COLORS["combined"], label="Combined candidate",
         )
         plotted = True
 
@@ -414,177 +754,287 @@ def generate_plots(data, predict_data, output_path, title, out_of_date_flag, fla
                 [
                     pd.DataFrame({
                         "Timestamp": [data.loc[idx, "Timestamp"]],
-                        "Predicted_Temperature": [valid_temp.iloc[-1]],
+                        "Predicted_Temperature_C": [valid_temp.iloc[-1]],
                     }),
                     prediction,
                 ],
                 ignore_index=True,
             )
             ax.plot(
-                p["Timestamp"], p["Predicted_Temperature"],
-                linestyle="--", label="LSTM forecast",
+                p["Timestamp"], p["Predicted_Temperature_C"],
+                linestyle="--", color=forecast_color,
+                label=f"{forecast_model or 'Direct'} 5-minute forecast",
             )
+            if {"Temperature_Lower_C", "Temperature_Upper_C"}.issubset(prediction):
+                ax.fill_between(
+                    prediction["Timestamp"], prediction["Temperature_Lower_C"],
+                    prediction["Temperature_Upper_C"], alpha=0.14,
+                    color=forecast_color,
+                    label="80% forecast interval",
+                )
             plotted = True
 
     if plotted:
         ax.set_ylabel("°C")
+        _add_fahrenheit_axis(ax)
         ax.legend(loc="best")
         _safe_set_ylim(
             ax,
             [
                 data["DHT22_Temperature_C"],
-                data["BME680_Temperature_C"],
+                data.get("Secondary_Temperature_C"),
                 data["Combined_Temperature_C"],
             ],
         )
     else:
         _dead_sensor_notice(ax, "No temperature measurements")
-    ax.set_title("Temperature — DHT22, BME680 and Combined")
+    ax.set_title("Temperature — Individual DHTs, Ensemble, BME and Combined")
     ax.grid(alpha=0.3)
 
-    # 2. Relative humidity: DHT22, BME680, and their candidate combination.
-    ax = axs[0, 1]
+    # 2. Relative humidity, retaining truthful labels across BME hardware eras.
+    ax = axs[1, 0]
     plotted = False
     if has_data("DHT22_Humidity_percent_Smoothed"):
         ax.plot(
             data["Timestamp"], data["DHT22_Humidity_percent_Smoothed"],
-            linewidth=1.6, alpha=0.85, label="DHT22",
+            linewidth=1.6, alpha=0.9, color=SENSOR_COLORS["dht_ensemble"], label="DHT22",
         )
         plotted = True
-    if has_data("BME680_Humidity_percent_Smoothed"):
-        ax.plot(
-            data["Timestamp"], data["BME680_Humidity_percent_Smoothed"],
-            linewidth=1.6, alpha=0.85, label="BME680",
-        )
-        plotted = True
+    for column in sorted(c for c in data.columns if c.startswith("DHT_GPIO_") and c.endswith("_Humidity_percent_Smoothed")):
+        gpio = column.split("_")[2]
+        if has_data(column):
+            ax.plot(data["Timestamp"], data[column], linewidth=1.2, alpha=0.85,
+                    color=SENSOR_COLORS.get(f"dht_gpio_{gpio}", COLORS["green"]), label=f"DHT BCM GPIO {gpio}")
+            plotted = True
+    for model in ("BME280", "BME680"):
+        column = f"{model}_Humidity_percent_Smoothed"
+        if has_data(column):
+            ax.plot(data["Timestamp"], data[column], linewidth=1.6, alpha=0.9,
+                    color=SENSOR_COLORS[model.lower()], label=model)
+            plotted = True
     if has_data("Combined_Humidity_percent_Smoothed"):
         ax.plot(
             data["Timestamp"], data["Combined_Humidity_percent_Smoothed"],
-            linewidth=2.6, label="Combined candidate",
+            linewidth=2.6, color=SENSOR_COLORS["combined"], label="Combined candidate",
         )
         plotted = True
+    if not prediction.empty and "Predicted_Humidity_percent" in prediction:
+        valid_humidity = pd.to_numeric(
+            data["Ambient_Humidity_percent"], errors="coerce"
+        ).dropna()
+        if not valid_humidity.empty:
+            humidity_forecast = pd.concat([
+                pd.DataFrame({
+                    "Timestamp": [data.loc[valid_humidity.index[-1], "Timestamp"]],
+                    "Predicted_Humidity_percent": [valid_humidity.iloc[-1]],
+                }),
+                prediction[["Timestamp", "Predicted_Humidity_percent"]],
+            ], ignore_index=True)
+            ax.plot(
+                humidity_forecast["Timestamp"],
+                humidity_forecast["Predicted_Humidity_percent"],
+                linestyle="--", color=forecast_color,
+                label=f"{forecast_model or 'Direct'} 5-minute forecast",
+            )
+            if {"Humidity_Lower_percent", "Humidity_Upper_percent"}.issubset(prediction):
+                ax.fill_between(
+                    prediction["Timestamp"], prediction["Humidity_Lower_percent"],
+                    prediction["Humidity_Upper_percent"], alpha=0.14,
+                    color=forecast_color,
+                    label="80% forecast interval",
+                )
+            plotted = True
     if plotted:
         ax.set_ylim(0, 100)
         ax.set_ylabel("% RH")
         ax.legend(loc="best")
     else:
         _dead_sensor_notice(ax, "No humidity measurements")
-    ax.set_title("Relative Humidity — DHT22, BME680 and Combined")
+    ax.set_title("Relative Humidity — Individual DHTs, Ensemble, BME and Combined")
     ax.grid(alpha=0.3)
 
-    # 3. BME680 pressure.
-    ax = axs[1, 0]
-    if has_data("BME680_Pressure_hPa_Smoothed"):
+    # 3. Normalized pressure; the label states which real sensor contributed.
+    ax = axs[1, 1]
+    if has_data("Secondary_Pressure_hPa_Smoothed"):
         ax.plot(
-            data["Timestamp"], data["BME680_Pressure_hPa"],
-            alpha=0.20, label="Raw",
+            data["Timestamp"], data["Secondary_Pressure_hPa"],
+            alpha=0.22, color=COLORS["muted"], label="Raw",
         )
         ax.plot(
-            data["Timestamp"], data["BME680_Pressure_hPa_Smoothed"],
-            linewidth=2, label="BME680",
+            data["Timestamp"], data["Secondary_Pressure_hPa_Smoothed"],
+            linewidth=2, color=SENSOR_COLORS["pressure"], label="BME280 / historical BME680",
         )
         ax.set_ylabel("hPa")
         ax.legend(loc="best")
-        _safe_set_ylim(ax, [data["BME680_Pressure_hPa"]], minimum_pad=0.5)
+        _safe_set_ylim(ax, [data["Secondary_Pressure_hPa"]], minimum_pad=0.5)
     else:
-        _dead_sensor_notice(ax, "BME680 pressure unavailable")
+        _dead_sensor_notice(ax, "Environmental-sensor pressure unavailable")
     ax.set_title("Barometric Pressure")
     ax.grid(alpha=0.3)
 
     # 4. Camera lux metadata.
-    ax = axs[1, 1]
+    ax = axs[2, 0]
     if data["Camera_Lux_Recent"].notna().any():
-        ax.plot(data["Timestamp"], data["Camera_Lux_Recent"], alpha=0.25)
+        ax.plot(data["Timestamp"], data["Camera_Lux_Recent"], alpha=0.22,
+                color=COLORS["muted"])
         ax.plot(
             data["Timestamp"], data["Camera_Lux_Recent_Smoothed"],
-            linewidth=2, label="Camera metadata",
+            linewidth=2, color=SENSOR_COLORS["camera"], label="Camera metadata",
         )
         ax.set_ylabel("Lux (camera metadata)")
         ax.legend(loc="best")
         positive = data["Camera_Lux_Recent"].dropna()
         if len(positive) and (positive > 0).all():
             ax.set_yscale("log")
+        camera_change = pd.Timestamp("2026-09-15T20:24:42Z")
+        if data["Timestamp"].min() <= camera_change <= data["Timestamp"].max():
+            ax.axvline(camera_change, color=COLORS["violet"], linestyle="--", linewidth=1.3,
+                       label="Camera upgraded: OV5647 → IMX477")
+            ax.legend(loc="best")
     else:
         _dead_sensor_notice(ax, "No recent camera lux metadata")
     ax.set_title("Camera-Reported Light Level")
     ax.grid(alpha=0.3)
 
-    # 5. Heat index.
-    ax = axs[2, 0]
-    if has_data("Heat_Index_C_Smoothed"):
-        ax.plot(
-            data["Timestamp"], data["Heat_Index_C_Smoothed"],
-            label="Heat index / air temperature",
-        )
-        ax.set_ylabel("°C")
-        ax.legend(loc="best")
-    else:
-        _dead_sensor_notice(ax, "Heat index unavailable")
-    ax.set_title("Heat Index")
-    ax.grid(alpha=0.3)
-
-    # 6. Dew point.
+    # 5. Pressure-derived altitude (a measured-pressure product reported by the sensor).
     ax = axs[2, 1]
-    if has_data("Dew_Point_C_Smoothed"):
+    if has_data("Secondary_Altitude_m_Smoothed"):
         ax.plot(
-            data["Timestamp"], data["Dew_Point_C_Smoothed"],
-            label="Dew point",
+            data["Timestamp"], data["Secondary_Altitude_m_Smoothed"],
+            color=SENSOR_COLORS["altitude"],
+            label="Pressure-derived altitude (BME280 / historical BME680)",
         )
-        ax.set_ylabel("°C")
+        ax.set_ylabel("m")
         ax.legend(loc="best")
     else:
-        _dead_sensor_notice(ax, "Dew point unavailable")
-    ax.set_title("Dew Point")
+        _dead_sensor_notice(ax, "Pressure-derived altitude unavailable")
+    ax.set_title("Pressure-Derived Altitude")
     ax.grid(alpha=0.3)
 
-    # 7. Specific humidity from station Ambient_* + measured BME680 pressure.
-    ax = axs[3, 0]
-    if has_data("Specific_Humidity_gkg_Smoothed"):
-        ax.plot(
-            data["Timestamp"], data["Specific_Humidity_gkg_Smoothed"],
-            label="Specific humidity",
-        )
-        ax.set_ylabel("g/kg")
-        ax.legend(loc="best")
-    else:
-        _dead_sensor_notice(ax, "Specific humidity unavailable")
-    ax.set_title("Specific Humidity")
-    ax.grid(alpha=0.3)
-
-    # 8. Raw BME680 gas-sensor resistance. Do not present this as VOC
-    # concentration/AQI without a separate calibration/model.
-    ax = axs[3, 1]
-    if has_data("BME680_Gas_Resistance_ohm_Smoothed"):
-        gas_kohm = pd.to_numeric(
-            data["BME680_Gas_Resistance_ohm_Smoothed"], errors="coerce"
-        ) / 1000.0
-        ax.plot(
-            data["Timestamp"], gas_kohm,
-            linewidth=2, label="BME680 gas resistance",
-        )
-        ax.set_ylabel("Resistance (kΩ)")
-        ax.legend(loc="best")
-        _safe_set_ylim(ax, [gas_kohm], minimum_pad=0.2)
-    else:
-        _dead_sensor_notice(ax, "BME680 gas measurement unavailable")
-    ax.set_title("BME680 Gas Resistance")
-    ax.grid(alpha=0.3)
-
-    for ax in axs.flat:
+    for ax in (axis for axis in axs.flat if axis is not None):
         if ax.has_data():
             _configure_time_axis(ax, span.to_pytimedelta())
 
     latest_local = data["Timestamp"].iloc[-1].tz_convert(LOCAL_TZ)
-    fig.suptitle(
-        f"{title}\nLatest: {latest_local:%Y-%m-%d %H:%M:%S %Z}",
-        fontsize=14,
+    add_figure_header(
+        fig, f"{title.upper()}  |  UPDATED {latest_local:%Y-%m-%d %H:%M:%S %Z}",
     )
     if out_of_date_flag:
         fig.text(
             0.5, 0.5, "DATA STREAM STALE",
             ha="center", va="center", fontsize=48, alpha=0.12, rotation=30,
         )
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.tight_layout(rect=(0, 0, 1, 0.945), pad=0.7)
+    tmp = f"{output_path}.tmp.png"
+    fig.savefig(tmp, dpi=120)
+    plt.close(fig)
+    os.replace(tmp, output_path)
+
+
+def generate_derived_plots(data, output_path, title, out_of_date_flag):
+    """Render calculations separately from directly measured quantities."""
+    if data.empty:
+        logging.warning("No data for derived plot %s", output_path)
+        return
+
+    span = max(
+        data["Timestamp"].iloc[-1] - data["Timestamp"].iloc[0],
+        pd.Timedelta(minutes=1),
+    )
+    fig = plt.figure(figsize=(15, 18))
+    grid = fig.add_gridspec(5, 2)
+    axs = np.empty((5, 2), dtype=object)
+    for row in range(4):
+        for column in range(2):
+            axs[row, column] = fig.add_subplot(grid[row, column])
+    axs[4, 0] = fig.add_subplot(grid[4, :])
+    axs[4, 1] = None
+
+    def draw(
+        ax, columns, labels, ylabel, panel_title, *, zero_line=False,
+        fahrenheit=None,
+    ):
+        plotted = False
+        for column, label in zip(columns, labels):
+            if column in data and pd.to_numeric(data[column], errors="coerce").notna().any():
+                ax.plot(data["Timestamp"], data[column], linewidth=1.8, label=label)
+                plotted = True
+        if plotted:
+            ax.set_ylabel(ylabel)
+            if fahrenheit is not None:
+                _add_fahrenheit_axis(ax, difference=(fahrenheit == "difference"))
+            ax.legend(loc="best")
+            if zero_line:
+                ax.axhline(0, color=COLORS["muted"], linewidth=0.8, alpha=0.7)
+        else:
+            _dead_sensor_notice(ax, f"{panel_title} unavailable")
+        ax.set_title(panel_title)
+        ax.grid(alpha=0.3)
+
+    draw(axs[0, 0], ["VPD_kPa_Smoothed"], ["VPD"], "kPa", "Vapor-Pressure Deficit")
+    draw(
+        axs[0, 1], ["Wet_Bulb_C_Smoothed", "Dew_Point_C_Smoothed"],
+        ["Wet bulb", "Dew point"], "°C", "Wet-Bulb and Dew-Point Temperature",
+        fahrenheit="absolute",
+    )
+    draw(
+        axs[1, 0], ["Absolute_Humidity_gm3_Smoothed", "Specific_Humidity_gkg_Smoothed"],
+        ["Absolute humidity", "Specific humidity"], "g/m³ or g/kg",
+        "Atmospheric Moisture Content",
+    )
+    draw(
+        axs[1, 1], ["Dew_Point_Depression_C_Smoothed"],
+        ["Air temperature − dew point"], "°C", "Dew-Point Depression",
+        fahrenheit="difference",
+    )
+    draw(
+        axs[2, 0], ["Pressure_Change_1h_hPa", "Pressure_Change_3h_hPa"],
+        ["1-hour change", "3-hour change"], "hPa", "Pressure Tendency",
+        zero_line=True,
+    )
+    draw(
+        axs[2, 1], ["Temperature_Disagreement_C_Smoothed", "Humidity_Disagreement_pct_Smoothed"],
+        ["Temperature difference (°C)", "Humidity difference (% RH)"],
+        "°C / % RH", "DHT22 Ensemble Minus Secondary Sensor", zero_line=True,
+        fahrenheit="difference",
+    )
+    ax = axs[3, 0]
+    if data[["Fog_Risk_Level", "Frost_Risk_Level"]].notna().any().any():
+        ax.step(data["Timestamp"], data["Fog_Risk_Level"], where="post", label="Fog risk")
+        ax.step(data["Timestamp"], data["Frost_Risk_Level"], where="post", label="Frost risk")
+        ax.set_yticks([0, 1, 2], ["Low", "Watch", "Elevated"])
+        ax.set_ylim(-0.1, 2.1)
+        ax.legend(loc="best")
+    else:
+        _dead_sensor_notice(ax, "Risk indicators unavailable")
+    ax.set_title("Station-Based Fog and Frost Indicators")
+    ax.grid(alpha=0.3)
+
+    draw(
+        axs[3, 1], ["Heat_Index_C_Smoothed"], ["Heat index / air temperature"],
+        "°C", "Heat Index", fahrenheit="absolute",
+    )
+    draw(
+        axs[4, 0], ["Photoperiod_Hours"], ["Accumulated observed daylight"],
+        "hours today", "Observed Photoperiod (Camera Lux)",
+    )
+
+    for ax in (axis for axis in axs.flat if axis is not None):
+        if ax.has_data():
+            _configure_time_axis(ax, span.to_pytimedelta())
+    latest_local = data["Timestamp"].iloc[-1].tz_convert(LOCAL_TZ)
+    add_figure_header(
+        fig, f"{title.upper()}  |  UPDATED {latest_local:%Y-%m-%d %H:%M:%S %Z}",
+    )
+    fig.text(
+        0.5, 0.006,
+        "Fog/frost levels are sensor-based indicators, not forecasts.",
+        ha="center", fontsize=9, color=COLORS["muted"],
+    )
+    if out_of_date_flag:
+        fig.text(0.5, 0.5, "DATA STREAM STALE", ha="center", va="center",
+                 fontsize=48, alpha=0.12, rotation=30)
+    fig.tight_layout(rect=(0, 0.02, 1, 0.945), pad=0.7)
     tmp = f"{output_path}.tmp.png"
     fig.savefig(tmp, dpi=120)
     plt.close(fig)
@@ -603,7 +1053,7 @@ def generate_summary_plot(data, output_path, flags):
     if recent["Ambient_Temperature_C_Smoothed"].notna().any():
         line = ax_t.plot(
             recent["Timestamp"], recent["Ambient_Temperature_C_Smoothed"],
-            label="Ambient temperature",
+            color=COLORS["red"], label="Ambient temperature",
         )
         lines += line
         labels += [item.get_label() for item in line]
@@ -614,7 +1064,7 @@ def generate_summary_plot(data, output_path, flags):
         ax_h = ax_t.twinx()
         line = ax_h.plot(
             recent["Timestamp"], recent["Ambient_Humidity_percent_Smoothed"],
-            label="Ambient humidity", alpha=0.75,
+            color=COLORS["cyan"], label="Ambient humidity", alpha=0.85,
         )
         lines += line
         labels += [item.get_label() for item in line]
@@ -633,12 +1083,65 @@ def generate_summary_plot(data, output_path, flags):
         mdates.DateFormatter("%m-%d\n%H:%M", tz=LOCAL_TZ)
     )
     ax_t.tick_params(axis="x", rotation=30)
-    ax_t.set_title("Tempestas — latest 24 hours")
-    fig.tight_layout()
+    add_figure_header(fig, "TEMPESTAS SUMMARY  |  LATEST 24 HOURS")
+    fig.tight_layout(rect=(0, 0, 1, 0.945), pad=0.7)
     tmp = f"{output_path}.tmp.png"
     fig.savefig(tmp, dpi=120)
     plt.close(fig)
     os.replace(tmp, output_path)
+
+
+def generate_forecast_diagnostics(data, predict_data):
+    """Write the TCN loss history and a five-hours-back/five-hours-forward plot."""
+    if os.path.exists(FORECAST_REPORT_FILE):
+        try:
+            with open(FORECAST_REPORT_FILE, encoding="utf-8") as f:
+                report = json.load(f)
+            history = pd.DataFrame(report.get("tcn_loss_history", []))
+            if not history.empty:
+                fig, ax = plt.subplots(figsize=(10, 5))
+                ax.plot(history["epoch"], history["training_loss"], label="Training", color=COLORS["cyan"])
+                ax.plot(history["epoch"], history["validation_loss"], label="Validation", color=COLORS["amber"])
+                ax.set_xlabel("Epoch")
+                ax.set_ylabel("Scaled Huber loss")
+                add_figure_header(
+                    fig,
+                    f"TCN LEARNING CURVE  |  SELECTED MODEL: {str(report.get('selected_model', 'unknown')).upper()}",
+                )
+                ax.grid(alpha=0.3); ax.legend()
+                fig.tight_layout(rect=(0, 0, 1, 0.945), pad=0.7)
+                tmp = f"{FORECAST_LOSS_PLOT}.tmp.png"
+                fig.savefig(tmp, dpi=120); plt.close(fig); os.replace(tmp, FORECAST_LOSS_PLOT)
+        except Exception as exc:
+            logging.warning("Forecast loss plot failed: %s", exc)
+
+    forecast = _prepare_prediction_overlay(predict_data, data["Timestamp"].max())
+    if data.empty or forecast.empty:
+        return
+    latest = data["Timestamp"].max()
+    observed = data[data["Timestamp"] >= latest - pd.Timedelta(hours=5)]
+    model_name = str(forecast["Model"].iloc[0]) if "Model" in forecast else ""
+    model_color = MODEL_COLORS.get(model_name, COLORS["magenta"])
+    fig, (temp_ax, humidity_ax) = plt.subplots(2, 1, figsize=(13, 8), sharex=True)
+    temp_ax.plot(observed["Timestamp"], observed["Ambient_Temperature_C_Smoothed"], color=COLORS["cyan"], label="Observed")
+    temp_ax.plot(forecast["Timestamp"], forecast["Predicted_Temperature_C"], linestyle="--", color=model_color, label=f"{model_name or 'Model'} forecast")
+    temp_ax.fill_between(forecast["Timestamp"], forecast["Temperature_Lower_C"], forecast["Temperature_Upper_C"], color=model_color, alpha=0.15, label="80% interval")
+    temp_ax.axvline(latest, color=COLORS["muted"], linestyle=":", label="Forecast issued")
+    temp_ax.set_ylabel("°C"); _add_fahrenheit_axis(temp_ax); temp_ax.legend(loc="best"); temp_ax.grid(alpha=0.3)
+    temp_ax.set_title("Temperature: Five Hours Observed + Five Hours Forecast")
+
+    humidity_ax.plot(observed["Timestamp"], observed["Ambient_Humidity_percent_Smoothed"], color=COLORS["cyan"], label="Observed")
+    humidity_ax.plot(forecast["Timestamp"], forecast["Predicted_Humidity_percent"], linestyle="--", color=model_color, label=f"{model_name or 'Model'} forecast")
+    humidity_ax.fill_between(forecast["Timestamp"], forecast["Humidity_Lower_percent"], forecast["Humidity_Upper_percent"], color=model_color, alpha=0.15, label="80% interval")
+    humidity_ax.axvline(latest, color=COLORS["muted"], linestyle=":", label="Forecast issued")
+    humidity_ax.set_ylabel("% RH"); humidity_ax.set_ylim(0, 100); humidity_ax.legend(loc="best"); humidity_ax.grid(alpha=0.3)
+    humidity_ax.set_title("Relative Humidity: Five Hours Observed + Five Hours Forecast")
+    humidity_ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d\n%H:%M", tz=LOCAL_TZ))
+    humidity_ax.tick_params(axis="x", rotation=30)
+    add_figure_header(fig, "FORECAST DIAGNOSTIC  |  5 HOURS OBSERVED + 5 HOURS FORECAST")
+    fig.tight_layout(rect=(0, 0, 1, 0.945), pad=0.7)
+    tmp = f"{FORECAST_DIAGNOSTIC_PLOT}.tmp.png"
+    fig.savefig(tmp, dpi=120); plt.close(fig); os.replace(tmp, FORECAST_DIAGNOSTIC_PLOT)
 
 
 def save_last_minute_averages(data, predict_data, output_file, flags):
@@ -656,24 +1159,29 @@ def save_last_minute_averages(data, predict_data, output_file, flags):
     humidity = pd.to_numeric(
         recent["Ambient_Humidity_percent"], errors="coerce"
     ).mean()
-    pressure = pd.to_numeric(
-        recent["BME680_Pressure_hPa"], errors="coerce"
-    ).mean()
-    gas_ohm = pd.to_numeric(
-        recent["BME680_Gas_Resistance_ohm"], errors="coerce"
-    ).mean()
+    pressure = pd.to_numeric(recent["Secondary_Pressure_hPa"], errors="coerce").mean()
     lux = (
         recent["Camera_Lux_Recent"].mean()
         if recent["Camera_Lux_Recent"].notna().any()
         else np.nan
     )
+    if "BME280_Pressure_hPa" in recent and pd.to_numeric(
+        recent["BME280_Pressure_hPa"], errors="coerce"
+    ).notna().any():
+        secondary_model = "BME280"
+    elif "BME680_Pressure_hPa" in recent and pd.to_numeric(
+        recent["BME680_Pressure_hPa"], errors="coerce"
+    ).notna().any():
+        secondary_model = "BME680 (historical hardware)"
+    else:
+        secondary_model = "Unavailable"
 
     forecast = _prepare_prediction_overlay(predict_data, latest)
-    pred = forecast["Predicted_Temperature"].iloc[0] if not forecast.empty else np.nan
     local_time = latest.tz_convert(LOCAL_TZ)
 
-    rows = [
+    current_rows = [
         ("Updated", local_time.strftime("%Y-%m-%d %H:%M:%S %Z")),
+        ("Environmental sensor", secondary_model),
         (
             "Temperature",
             f"{temp_c:.2f} °C / {temp_f:.2f} °F"
@@ -688,21 +1196,34 @@ def save_last_minute_averages(data, predict_data, output_file, flags):
             f"{pressure:.2f} hPa" if np.isfinite(pressure) else "Unavailable",
         ),
         (
-            "BME680 gas resistance",
-            f"{gas_ohm / 1000.0:.2f} kΩ"
-            if np.isfinite(gas_ohm) else "Unavailable",
-        ),
-        (
             "Camera light",
             f"{lux:.1f} lx" if np.isfinite(lux) else "Unavailable",
         ),
-        (
-            "Next forecast",
-            f"{pred:.2f} °C" if np.isfinite(pred) else "Not yet available",
-        ),
     ]
-    table_rows = "\n".join(
-        f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows
+    current_table_rows = "\n".join(
+        f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in current_rows
+    )
+
+    summary_horizons = (10, 60, 180, 300)
+    forecast_rows = []
+    if not forecast.empty and "Horizon_Minutes" in forecast:
+        horizons = pd.to_numeric(forecast["Horizon_Minutes"], errors="coerce")
+        for minutes in summary_horizons:
+            matching = forecast[horizons == minutes]
+            if matching.empty:
+                continue
+            row = matching.iloc[0]
+            forecast_time = pd.to_datetime(row["Timestamp"], utc=True).tz_convert(LOCAL_TZ)
+            label = forecast_time.strftime("%I:%M %p %Z").lstrip("0")
+            predicted_c = float(row["Predicted_Temperature_C"])
+            predicted_f = predicted_c * 9.0 / 5.0 + 32.0
+            predicted_rh = float(row["Predicted_Humidity_percent"])
+            forecast_rows.append(
+                f"<tr><th>{label}</th><td>{predicted_c:.1f} °C / "
+                f"{predicted_f:.1f} °F</td><td>{predicted_rh:.0f} %</td></tr>"
+            )
+    forecast_table_rows = "\n".join(forecast_rows) or (
+        '<tr><td colspan="3">Forecast not yet available</td></tr>'
     )
     html = f"""<!DOCTYPE html>
 <html>
@@ -712,11 +1233,20 @@ def save_last_minute_averages(data, predict_data, output_file, flags):
 <style>
 table {{ border-collapse: collapse; width: 100%; }}
 th, td {{ border: 1px solid black; padding: 8px; text-align: center; }}
+.forecast-heading {{ margin: 14px 0 5px; font-size: 13pt; color: #2a4e1a; }}
+.forecast-table th:first-child {{ width: 28%; }}
 </style>
 </head>
-<body>
+<body data-observation-timestamp="{latest.isoformat()}">
 <table>
-{table_rows}
+{current_table_rows}
+</table>
+<h2 class="forecast-heading">Local Forecast</h2>
+<table class="forecast-table">
+<thead><tr><th>Forecast Time</th><th>Temperature</th><th>Relative Humidity</th></tr></thead>
+<tbody>
+{forecast_table_rows}
+</tbody>
 </table>
 </body>
 </html>
@@ -724,10 +1254,14 @@ th, td {{ border: 1px solid black; padding: 8px; text-align: center; }}
     _safe_atomic_text_write(output_file, html)
 
 
-def save_latest_copy(image_dir, output_name="latest.jpg"):
+def save_latest_copy(
+    image_dir,
+    output_name="latest.jpg",
+    thumbnail_name="latest_thumbnail.jpg",
+):
     image_files = [
         p for p in glob.glob(os.path.join(image_dir, "*.jpg"))
-        if os.path.basename(p) != output_name
+        if os.path.basename(p) not in {output_name, thumbnail_name}
     ]
     if not image_files:
         return False
@@ -735,6 +1269,22 @@ def save_latest_copy(image_dir, output_name="latest.jpg"):
     tmp = os.path.join(image_dir, f".{output_name}.tmp")
     shutil.copy2(latest_file, tmp)
     os.replace(tmp, os.path.join(image_dir, output_name))
+
+    thumbnail_path = os.path.join(image_dir, thumbnail_name)
+    thumbnail_tmp = os.path.join(image_dir, f".{thumbnail_name}.tmp")
+    with Image.open(latest_file) as source:
+        thumbnail = source.convert("RGB")
+        thumbnail.thumbnail((960, 720), Image.Resampling.LANCZOS)
+        thumbnail.save(thumbnail_tmp, format="JPEG", quality=78, optimize=True)
+    os.replace(thumbnail_tmp, thumbnail_path)
+    # Keep generated derivatives older than their source. This prevents an
+    # already-running watchdog from mistaking the thumbnail for a new camera
+    # capture during a rolling deployment.
+    source_stat = os.stat(latest_file)
+    os.utime(
+        thumbnail_path,
+        ns=(source_stat.st_atime_ns, max(0, source_stat.st_mtime_ns - 1)),
+    )
     return True
 
 
@@ -756,7 +1306,26 @@ def _font(size):
     return ImageFont.load_default()
 
 
-def _generate_gif_with_plot(image_dir, output_gif, data, lookback, frame_duration_ms):
+def _latest_source_image_mtime(image_dir):
+    paths = [p for p in glob.glob(os.path.join(image_dir, "*.jpg"))
+             if os.path.basename(p) not in {"latest.jpg", "latest_thumbnail.jpg"}]
+    return max((os.path.getmtime(path) for path in paths), default=None)
+
+
+def _video_needs_update(image_dir, output_video, minimum_age=None):
+    latest_source = _latest_source_image_mtime(image_dir)
+    if latest_source is None:
+        return False
+    if not os.path.exists(output_video):
+        return True
+    if latest_source <= os.path.getmtime(output_video):
+        return False
+    if minimum_age is not None and time.time() - os.path.getmtime(output_video) < minimum_age:
+        return False
+    return True
+
+
+def _generate_webm_with_plot(image_dir, output_video, data, lookback, fps):
     now = pd.Timestamp.now(tz="UTC")
     start = now - pd.Timedelta(lookback)
     images = []
@@ -766,97 +1335,66 @@ def _generate_gif_with_plot(image_dir, output_gif, data, lookback, frame_duratio
             images.append((path, ts))
     images.sort(key=lambda item: item[1])
     if len(images) < 2:
-        logging.info("Not enough recent images for %s", output_gif)
+        logging.info("Not enough recent images for %s", output_video)
         return
-
-    frames = []
     data_window = data[(data["Timestamp"] >= start) & (data["Timestamp"] <= now)]
     if len(data_window) > 1000:
         data_window = data_window.iloc[:: max(1, len(data_window) // 1000)]
 
-    for img_path, ts in images:
-        try:
-            with Image.open(img_path) as source:
-                img = source.convert("RGB").copy()
-        except Exception as exc:
-            logging.warning("Skipping unreadable image %s: %s", img_path, exc)
-            continue
+    def frames():
+        for img_path, ts in images:
+            try:
+                with Image.open(img_path) as source:
+                    img = source.convert("RGB")
+                    img.thumbnail((1280, 960), Image.Resampling.LANCZOS)
+                    camera_frame = Image.new("RGB", (1280, 960), "black")
+                    camera_frame.paste(img, ((1280 - img.width) // 2, (960 - img.height) // 2))
+            except Exception as exc:
+                logging.warning("Skipping unreadable image %s: %s", img_path, exc)
+                continue
 
-        local_ts = ts.tz_convert(LOCAL_TZ)
-        draw = ImageDraw.Draw(img)
-        text = local_ts.strftime("%Y-%m-%d %H:%M:%S %Z")
-        draw.rectangle((5, 5, min(img.width - 5, 520), 45), fill=(0, 0, 0))
-        draw.text((12, 10), text, font=_font(24), fill=(255, 255, 255))
+            local_ts = ts.tz_convert(LOCAL_TZ)
+            draw = ImageDraw.Draw(camera_frame)
+            text = local_ts.strftime("%Y-%m-%d %H:%M:%S %Z")
+            draw.rectangle((5, 5, 525, 45), fill=(0, 0, 0))
+            draw.text((12, 10), text, font=_font(24), fill=(255, 255, 255))
 
-        subset = data_window[data_window["Timestamp"] <= ts]
-        fig, ax = plt.subplots(figsize=(8, 3))
-        plotted = False
-        if (
-            not subset.empty
-            and subset["Ambient_Temperature_C_Smoothed"].notna().any()
-        ):
-            ax.plot(
-                subset["Timestamp"], subset["Ambient_Temperature_C_Smoothed"],
-                label="Temperature",
-            )
-            ax.set_ylabel("°C")
-            plotted = True
+            subset = data_window[data_window["Timestamp"] <= ts]
+            fig, ax = plt.subplots(figsize=(12.8, 3.2), dpi=100)
+            plotted = False
+            if not subset.empty and subset["Ambient_Temperature_C_Smoothed"].notna().any():
+                ax.plot(subset["Timestamp"], subset["Ambient_Temperature_C_Smoothed"], label="Temperature")
+                ax.set_ylabel("°C"); plotted = True
+            if not subset.empty and subset["Ambient_Humidity_percent_Smoothed"].notna().any():
+                ax2 = ax.twinx()
+                ax2.plot(subset["Timestamp"], subset["Ambient_Humidity_percent_Smoothed"], alpha=0.6, label="RH")
+                ax2.set_ylabel("% RH"); ax2.set_ylim(0, 100); plotted = True
+            if not plotted:
+                ax.text(0.5, 0.5, "No weather data", transform=ax.transAxes, ha="center", va="center")
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=LOCAL_TZ))
+            ax.grid(alpha=0.3); fig.tight_layout()
+            fig.canvas.draw()
+            rgba = np.asarray(fig.canvas.buffer_rgba())
+            plot_img = Image.fromarray(rgba[:, :, :3].copy(), mode="RGB")
+            plt.close(fig)
 
-        if (
-            not subset.empty
-            and subset["Ambient_Humidity_percent_Smoothed"].notna().any()
-        ):
-            ax2 = ax.twinx()
-            ax2.plot(
-                subset["Timestamp"], subset["Ambient_Humidity_percent_Smoothed"],
-                alpha=0.6, label="RH",
-            )
-            ax2.set_ylabel("% RH")
-            ax2.set_ylim(0, 100)
-            plotted = True
+            combined = Image.new("RGB", (1280, 1280))
+            combined.paste(camera_frame, (0, 0))
+            combined.paste(plot_img, (0, 960))
+            yield combined
 
-        if not plotted:
-            ax.text(
-                0.5, 0.5, "No weather data",
-                transform=ax.transAxes, ha="center", va="center",
-            )
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=LOCAL_TZ))
-        ax.grid(alpha=0.3)
-        fig.tight_layout()
-        buf = BytesIO()
-        fig.savefig(buf, format="png", dpi=80)
-        plt.close(fig)
-        buf.seek(0)
-        with Image.open(buf) as pimg:
-            plot_img = pimg.convert("RGB").copy()
-
-        new_h = int(plot_img.height * img.width / plot_img.width)
-        plot_img = plot_img.resize((img.width, new_h), Image.Resampling.LANCZOS)
-        combined = Image.new("RGB", (img.width, img.height + new_h))
-        combined.paste(img, (0, 0))
-        combined.paste(plot_img, (0, img.height))
-        frames.append(combined)
-
-    if len(frames) < 2:
-        return
-    tmp = f"{output_gif}.tmp.gif"
-    frames[0].save(
-        tmp,
-        save_all=True,
-        append_images=frames[1:],
-        duration=frame_duration_ms,
-        loop=0,
-        optimize=True,
-    )
-    os.replace(tmp, output_gif)
+    count = _stream_webm_frames(frames(), output_video, (1280, 1280), fps)
+    logging.info("Wrote %s with %d streamed frames", output_video, count)
 
 
-def generate_hourly_gif_with_plot(image_dir, output_gif, data, sensor_flags=None):
-    _generate_gif_with_plot(image_dir, output_gif, data, "1h", 150)
+def generate_hourly_video_with_plot(image_dir, output_video, data, sensor_flags=None):
+    if _video_needs_update(image_dir, output_video):
+        _generate_webm_with_plot(image_dir, output_video, data, "1h", 1000 / 150)
 
 
-def generate_daily_gif_with_plot(image_dir, output_gif, data, sensor_flags=None):
-    _generate_gif_with_plot(image_dir, output_gif, data, "24h", 250)
+def generate_daily_video_with_plot(image_dir, output_video, data, sensor_flags=None):
+    if _video_needs_update(image_dir, output_video, minimum_age=3600):
+        _generate_webm_with_plot(image_dir, output_video, data, "24h", 4)
 
 
 def gather_system_stats(output_file=None):
@@ -904,8 +1442,8 @@ def plot_system_stats(csv_file=None, output_image=None):
         ax2.set_ylabel("CPU temperature (°C)")
     ax1.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M", tz=LOCAL_TZ))
     ax1.tick_params(axis="x", rotation=30)
-    ax1.set_title("Cirrus system statistics")
-    fig.tight_layout()
+    add_figure_header(fig, "CIRRUS SYSTEM STATISTICS")
+    fig.tight_layout(rect=(0, 0, 1, 0.945), pad=0.7)
     tmp = f"{output_image}.tmp.png"
     fig.savefig(tmp, dpi=120)
     plt.close(fig)
@@ -925,10 +1463,10 @@ def plot_pi_system_stats(csv_file=None, output_image=None):
     df = df.dropna(subset=["Timestamp"]).sort_values("Timestamp").tail(20000)
     if df.empty:
         return
-    cpu_color = "#1f77b4"
-    memory_color = "#2ca02c"
-    temp_color = "#d62728"
-    disk_color = "#9467bd"
+    cpu_color = COLORS["cyan"]
+    memory_color = COLORS["green"]
+    temp_color = COLORS["red"]
+    disk_color = COLORS["violet"]
 
     fig, usage_ax = plt.subplots(figsize=(15, 6))
     cpu = pd.to_numeric(df["CPU_Usage_percent"], errors="coerce")
@@ -977,14 +1515,14 @@ def plot_pi_system_stats(csv_file=None, output_image=None):
             usage_ax.scatter(
                 df.loc[throttle_mask, "Timestamp"],
                 np.full(throttle_mask.sum(), 98),
-                color="#ff7f0e", marker="x", s=28, zorder=5,
+                color=COLORS["amber"], marker="x", s=28, zorder=5,
                 label="Throttle / under-voltage flag",
             )
 
     usage_ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M", tz=LOCAL_TZ))
     usage_ax.tick_params(axis="x", rotation=30)
     usage_ax.set_xlabel(f"Time ({LOCAL_TZ.key})")
-    usage_ax.set_title("Raspberry Pi Health")
+    add_figure_header(fig, "RASPBERRY PI HEALTH")
 
     handles = []
     labels = []
@@ -994,7 +1532,7 @@ def plot_pi_system_stats(csv_file=None, output_image=None):
         labels.extend(axis_labels)
     usage_ax.legend(handles, labels, loc="upper left", ncol=2, framealpha=0.9)
 
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 0.945), pad=0.7)
     fig.subplots_adjust(right=0.86)
     tmp = f"{output_image}.tmp.png"
     fig.savefig(tmp, dpi=120)
@@ -1003,67 +1541,96 @@ def plot_pi_system_stats(csv_file=None, output_image=None):
 
 
 def prepare_forecast(master_file: str) -> pd.DataFrame:
-    """Return a current forecast or an empty frame when insufficient data exist."""
-    empty = pd.DataFrame(columns=["Timestamp", "Predicted_Temperature"])
+    """Train/load v4 and return direct five-minute forecasts through +5h."""
+    columns = [
+        "Issued_At", "Timestamp", "Horizon_Minutes", "Horizon_Hours", "Predicted_Temperature_C",
+        "Temperature_Lower_C", "Temperature_Upper_C", "Predicted_Humidity_percent",
+        "Humidity_Lower_percent", "Humidity_Upper_percent", "Model", "Validation_Score",
+    ]
+    empty = pd.DataFrame(columns=columns)
     try:
-        forecaster = WeatherForecaster(
-            master_file=master_file,
-            hidden_dim=96,
-            num_layers=2,
-            batch_size=128,
-            seq_length=FORECAST_SEQUENCE_MINUTES,
-            feature_cols=["Ambient_Temperature_C", "Ambient_Humidity_percent"],
-            target_col="Ambient_Temperature_C",
-        )
-        recent = forecaster.load_master_data()
-    except Exception as exc:
+        forecaster = WeatherForecaster(master_file=master_file)
+    except InsufficientForecastData as exc:
         logging.info("Forecast unavailable: %s", exc)
         return empty
-
-    if len(recent) < FORECAST_MIN_RESAMPLED_ROWS:
-        logging.info(
-            "Forecast disabled until %d valid one-minute rows exist (currently %d)",
-            FORECAST_MIN_RESAMPLED_ROWS,
-            len(recent),
-        )
+    except Exception as exc:
+        logging.warning("Forecast initialization failed: %s", exc)
         return empty
 
-    now_local = datetime.now(LOCAL_TZ)
     need_train = not os.path.exists(MODEL_FILE)
     if os.path.exists(MODEL_FILE):
         model_age = datetime.now(timezone.utc) - datetime.fromtimestamp(
             os.path.getmtime(MODEL_FILE), tz=timezone.utc
         )
-        if model_age > timedelta(days=1) and now_local.hour == 4:
+        if model_age > timedelta(hours=6):
             need_train = True
 
     if not need_train:
         try:
             forecaster.load_model(MODEL_FILE)
         except Exception as exc:
-            logging.warning("Existing v2 forecast model unusable; retraining: %s", exc)
+            logging.warning("Existing v4 forecast model unusable; retraining: %s", exc)
             need_train = True
 
     if need_train:
         try:
-            forecaster.train_model(epochs=30)
+            report = forecaster.train_and_select(epochs=40)
             forecaster.save_model(MODEL_FILE)
-            forecaster.plot_training_loss(
-                "training_loss.csv", os.path.join(BASE_DIR, "training_loss_plot.png")
+            logging.info(
+                "Forecast model selected: %s; relative validation score %.3f",
+                report["selected_model"],
+                report["validation_score_relative_to_persistence"][report["selected_model"]],
             )
         except Exception as exc:
             logging.warning("Forecast training failed: %s", exc)
             return empty
 
     try:
-        recent = forecaster.load_master_data()
-        seq = recent[forecaster.feature_cols].to_numpy(dtype=np.float32)[-forecaster.seq_length :]
-        predictions = forecaster.predict_future(seq, steps_ahead=FORECAST_STEPS)
-        timestamps = pd.to_datetime(recent["Timestamp"], utc=True)
-        interval = (timestamps.iloc[-1] - timestamps.iloc[-2]).total_seconds()
-        future = forecaster.infer_timestamps(timestamps.iloc[-1], FORECAST_STEPS, interval)
-        forecaster.save_predictions_to_csv(predictions, future, PREDICT_FILE)
-        return pd.DataFrame({"Timestamp": future, "Predicted_Temperature": predictions})
+        # Once at least 20 complete live forecast issues have matured for each
+        # candidate, live skill can supersede the internal validation winner.
+        if os.path.exists(FORECAST_METRICS_FILE):
+            try:
+                with open(FORECAST_METRICS_FILE, encoding="utf-8") as handle:
+                    live_metrics = json.load(handle)
+                models = live_metrics.get("scopes", {}).get("7_days", {}).get("models", {})
+                eligible = {}
+                for name, values in models.items():
+                    temp_skill = values.get("temperature_skill_vs_persistence")
+                    humidity_skill = values.get("humidity_skill_vs_persistence")
+                    if values.get("count", 0) >= 1200 and temp_skill is not None and humidity_skill is not None:
+                        eligible[name] = (temp_skill + humidity_skill) / 2.0
+                if eligible:
+                    live_winner = min(eligible, key=eligible.get)
+                    forecaster.selected_model = live_winner if eligible[live_winner] < 0.98 else "persistence"
+                    logging.info(
+                        "Live verification selected %s (combined skill %.3f)",
+                        forecaster.selected_model, eligible.get(forecaster.selected_model, 1.0),
+                    )
+            except Exception as exc:
+                logging.warning("Could not apply live model selection: %s", exc)
+
+        predictions = forecaster.predict()
+        forecaster.save_predictions_to_csv(predictions, PREDICT_FILE)
+        candidates = [
+            forecaster.predict(model_name)
+            for model_name in ("persistence", "seasonal", "ridge", "tree", "tcn")
+        ]
+        training_end = forecaster.report.get("test_end")
+        added = archive_candidate_forecasts(
+            candidates, FORECAST_ARCHIVE_FILE, training_end=training_end,
+        )
+        verified = verify_matured_forecasts(
+            FORECAST_ARCHIVE_FILE, master_file, FORECAST_VERIFICATION_FILE,
+        )
+        generate_verification_products(
+            FORECAST_VERIFICATION_FILE, FORECAST_METRICS_FILE,
+            FORECAST_SKILL_PLOT, FORECAST_SCATTER_PLOT,
+            FORECAST_LEADERBOARD_PLOT, FORECAST_COVERAGE_PLOT,
+        )
+        logging.info(
+            "Forecast ledger updated: archived=%d newly_verified=%d", added, verified
+        )
+        return predictions
     except Exception as exc:
         logging.warning("Forecast inference failed: %s", exc)
         return empty
@@ -1077,7 +1644,7 @@ def run_wildlife_detection():
         bird_detection.run_detection_pipeline(
             image_dir=IMAGE_DIR,
             output_dir=os.path.join(IMAGE_DIR, "birds"),
-            confidence_threshold=0.20,
+            confidence_threshold=0.55,
             log_file=os.path.join(IMAGE_DIR, "birds", "processed_images.json"),
             hours_back=3,
             target_classes=[
@@ -1113,19 +1680,31 @@ def main():
 
     flags = check_sensor_validity(master_data)
 
-    # Derivation is row-wise/NaN-safe. A failed DHT22 must not stop BME680 gas
-    # or pressure products, and a failed BME680 must not stop DHT22 products.
+    # Derivation is row-wise/NaN-safe. A failed sensor never stops products from
+    # the remaining DHT/BME channels; BME680 gas remains historical-only.
     master_data = derive_metrics(master_data, flags)
-    generate_json_from_data(master_data[WEATHER_COLUMNS], MASTER_FILE_JSON)
+    generate_json_from_data(master_data, MASTER_FILE_JSON)
 
-    if flags["ambient_temp"] and flags["ambient_humidity"]:
+    try:
+        generate_storm_warning_products(master_data, BASE_DIR, LOCAL_TZ)
+    except Exception as exc:
+        # The outlook is an additional product. It must never prevent the
+        # measured-data plots and summaries from being refreshed.
+        logging.warning("Local storm outlook generation failed: %s", exc)
+
+    try:
+        generate_rain_products(master_data, BASE_DIR, LOCAL_TZ)
+    except Exception as exc:
+        logging.warning("Local rain evidence generation failed: %s", exc)
+
+    if flags["combined_temp"] and flags["combined_humidity"]:
         predict_data = prepare_forecast(MASTER_FILE)
     else:
         logging.info(
-            "Forecast disabled while current Ambient temperature/humidity is unavailable"
+            "Forecast disabled while current combined temperature/humidity is unavailable"
         )
         predict_data = pd.DataFrame(
-            columns=["Timestamp", "Predicted_Temperature"]
+            columns=["Timestamp", "Predicted_Temperature_C"]
         )
 
     now_utc = pd.Timestamp.now(tz="UTC")
@@ -1154,10 +1733,17 @@ def main():
             int(stale),
             flags,
         )
+        generate_derived_plots(
+            subset,
+            os.path.join(BASE_DIR, f"derived_plot_{label}.png"),
+            f"Derived Weather Quantities ({label.replace('_', ' ').title()})",
+            int(stale),
+        )
 
     generate_summary_plot(
         master_data, os.path.join(BASE_DIR, "summary_plot.png"), flags
     )
+    generate_forecast_diagnostics(master_data, predict_data)
     save_last_minute_averages(
         master_data,
         predict_data,
@@ -1166,10 +1752,15 @@ def main():
     )
 
     try:
-        generate_hourly_gif_with_plot(IMAGE_DIR, HOURLY_GIF, master_data, flags)
-        generate_daily_gif_with_plot(IMAGE_DIR, DAILY_GIF, master_data, flags)
+        generate_thermodynamic_state_video(master_data, THERMODYNAMIC_VIDEO)
     except Exception as exc:
-        logging.warning("GIF generation failed: %s", exc)
+        logging.warning("Thermodynamic state-space video generation failed: %s", exc)
+
+    try:
+        generate_hourly_video_with_plot(IMAGE_DIR, HOURLY_VIDEO, master_data, flags)
+        generate_daily_video_with_plot(IMAGE_DIR, DAILY_VIDEO, master_data, flags)
+    except Exception as exc:
+        logging.warning("Timelapse video generation failed: %s", exc)
 
     try:
         plot_system_stats()

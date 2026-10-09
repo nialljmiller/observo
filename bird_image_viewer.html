@@ -57,8 +57,9 @@
 </dialog>
 
 <script>
-  const manifestUrl = '/bigdata/weather_station/images/birds/manifest.json';
-  const imageBase = '/bigdata/weather_station/images/birds/';
+  const manifestUrl = '/weather/images/birds/manifest.json';
+  const imageBase = '/weather/images/birds/';
+  const minimumConfidence = 0.55;
   const perPage = 24;
   let images = [];
   let currentPage = 1;
@@ -80,6 +81,7 @@
       image.src = imageBase + encodeURIComponent(record.filename);
       image.alt = `Detected ${detection.species || 'animal'}`;
       image.loading = 'lazy';
+      image.decoding = 'async';
       image.addEventListener('click', () => openLightbox(image.src, image.alt));
       const caption = document.createElement('figcaption');
       const species = document.createElement('span');
@@ -87,7 +89,11 @@
       species.textContent = detection.species || 'animal';
       const details = document.createElement('span');
       details.className = 'details';
-      details.textContent = `${localTime(record.timestamp)} · ${Math.round(detection.detector_confidence * 100)}%`;
+      const animalConfidence = `${Math.round(detection.detector_confidence * 100)}% animal detection`;
+      const speciesConfidence = detection.species && detection.species !== 'animal'
+        ? ` · ${Math.round(Number(detection.species_confidence || 0) * 100)}% species confidence`
+        : '';
+      details.textContent = `${localTime(record.timestamp)} · ${animalConfidence}${speciesConfidence}`;
       caption.append(species, details);
       figure.append(image, caption);
       gallery.append(figure);
@@ -118,7 +124,11 @@
       const response = await fetch(manifestUrl, { cache: 'no-store' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const manifest = await response.json();
-      images = Array.isArray(manifest.images) ? manifest.images : [];
+      images = Array.isArray(manifest.images)
+        ? manifest.images.filter(record => record.detections?.some(
+            detection => Number(detection.detector_confidence) >= minimumConfidence
+          ))
+        : [];
       status.textContent = images.length ? `${images.length} detection image${images.length === 1 ? '' : 's'}` : 'No wildlife has been detected yet.';
       document.getElementById('pagination').hidden = images.length <= perPage;
       render();

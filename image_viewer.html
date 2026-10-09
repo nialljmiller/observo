@@ -136,6 +136,8 @@
       let img = document.createElement("img");
       img.src = `${imageDir}/${file}`;
       img.alt = file;
+      img.loading = "lazy";
+      img.decoding = "async";
       img.onclick = () => openLightbox(img.src);
 
       let caption = document.createElement("div");

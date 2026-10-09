@@ -17,29 +17,69 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
 
+from weather_schema import normalize_environmental_sensor_columns
+
 
 # --- Configuration ---
-SMTP_USER = "cirrus.noreply@gmail.com"
-SMTP_PASS = "jnlaisebvidlrioh"
-EMAILS_TO = ["niall.j.miller@gmail.com", "kkatherinegmiller@gmail.com"]
-EMAIL_TO  = "niall.j.miller@gmail.com"
+# Secrets and private recipient addresses must remain outside the Apache
+# document root. Environment variables take precedence over this file.
+EMAIL_CONFIG_PATH = "/media/bigdata/.weather_station_email.env"
 
 WEATHER_DATA_PATH         = "/media/bigdata/weather_station/all_data.csv"
 WEATHER_CURRENT_DATA_PATH = "/media/bigdata/weather_station/weather_data.csv"
 WEATHER_IMAGE_DIR         = "/media/bigdata/weather_station/images/"
 ALERT_LOG_PATH            = "/media/bigdata/weather_station/alerts.log"
-SUBSCRIBERS_PATH          = "/media/bigdata/subscribers.txt"
+SUBSCRIBERS_PATH          = "/media/bigdata/.weather_station_private/subscribers.txt"
 LAST_SUMMARY_FILE         = "/media/bigdata/weather_station/last_daily_summary.txt"
+LAST_STALE_ALERT_FILE     = "/media/bigdata/weather_station/last_stale_alert.txt"
 
 MAX_FILE_AGE_HOURS = 1.0
+STALE_ALERT_INTERVAL_HOURS = 5.0
 
 
-def get_subscribers():
+def load_email_config():
+    """Load private mail settings without providing insecure defaults."""
+    file_values = {}
+    try:
+        with open(EMAIL_CONFIG_PATH) as config_file:
+            for raw_line in config_file:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                file_values[key.strip()] = value.strip()
+    except FileNotFoundError:
+        pass
+
+    def setting(name):
+        return os.environ.get(name, file_values.get(name, "")).strip()
+
+    smtp_user = setting("WEATHER_SMTP_USER")
+    smtp_password = setting("WEATHER_SMTP_PASSWORD")
+    alert_emails = [
+        address.strip().lower()
+        for address in setting("WEATHER_ALERT_EMAILS").split(",")
+        if address.strip()
+    ]
+    if not smtp_user or not smtp_password or not alert_emails:
+        raise RuntimeError(
+            f"Email is not configured. Set WEATHER_SMTP_USER, "
+            f"WEATHER_SMTP_PASSWORD, and WEATHER_ALERT_EMAILS in {EMAIL_CONFIG_PATH} "
+            "or in the process environment."
+        )
+    return {
+        "smtp_user": smtp_user,
+        "smtp_password": smtp_password,
+        "alert_emails": alert_emails,
+    }
+
+
+def get_subscribers(fallback=None):
     try:
         with open(SUBSCRIBERS_PATH) as f:
-            return [line.strip() for line in f if line.strip()]
+            return sorted({line.strip().lower() for line in f if line.strip()})
     except FileNotFoundError:
-        return [EMAIL_TO]
+        return list(fallback or [])
 
 
 # --- Utility Functions ---
@@ -67,78 +107,47 @@ def get_weather_summary():
     """Generate summary of weather station data, gracefully handling offline sensors."""
     try:
         df = pd.read_csv(WEATHER_DATA_PATH)
-        df["Timestamp"] = pd.to_datetime(df["Timestamp"])
+        df = normalize_environmental_sensor_columns(df)
+        df["Timestamp"] = pd.to_datetime(df["Timestamp"], errors="coerce", utc=True)
+        df = df.dropna(subset=["Timestamp"])
         df = df.sort_values("Timestamp", ascending=False)
         recent  = df.iloc[0]
         last_24h = df[df["Timestamp"] >= df["Timestamp"].max() - pd.Timedelta(hours=24)]
 
-        def valid(col):
-            return col in last_24h.columns and last_24h[col].notna().mean() >= 0.10
+        def metric(column):
+            values = pd.to_numeric(last_24h.get(column), errors="coerce")
+            current = pd.to_numeric(pd.Series([recent.get(column)]), errors="coerce").iloc[0]
+            return current, values.mean(), values.min(), values.max()
 
-        dht_temp_valid = valid("DHT_Temperature_C")
-        dht_hum_valid  = valid("DHT_Humidity_percent")
-        bh1750_valid   = valid("BH1750_Light_lx")
-
-        bmp_temp_current = recent["BMP_Temperature_C"]
-        bmp_temp_max = last_24h["BMP_Temperature_C"].max()
-        bmp_temp_min = last_24h["BMP_Temperature_C"].min()
-        bmp_temp_avg = last_24h["BMP_Temperature_C"].mean()
-        pressure_current = recent["BMP_Pressure_hPa"]
-        pressure_avg = last_24h["BMP_Pressure_hPa"].mean()
-
-        if dht_temp_valid:
-            dht_temp_current = recent["DHT_Temperature_C"]
-            dht_temp_avg = last_24h["DHT_Temperature_C"].mean()
-            dht_temp_section = (
-                f"DHT Temperature:\n"
-                f"  Current: {format_value(dht_temp_current)}°C ({format_value(dht_temp_current * 9/5 + 32)}°F)\n"
-                f"  24h Avg: {format_value(dht_temp_avg)}°C ({format_value(dht_temp_avg * 9/5 + 32)}°F)\n"
-            )
-        else:
-            dht_temp_section = "DHT Temperature:\n  Sensor Offline\n"
-
-        if dht_hum_valid:
-            humidity_current = recent["DHT_Humidity_percent"]
-            humidity_avg = last_24h["DHT_Humidity_percent"].mean()
-            humidity_section = (
-                f"Humidity:\n"
-                f"  Current: {format_value(humidity_current)}%\n"
-                f"  24h Avg: {format_value(humidity_avg)}%\n"
-            )
-        else:
-            humidity_section = "Humidity:\n  Sensor Offline\n"
-
-        if bh1750_valid:
-            light_current = recent["BH1750_Light_lx"]
-            light_avg = last_24h["BH1750_Light_lx"].mean()
-            light_max = last_24h["BH1750_Light_lx"].max()
-            light_section = (
-                f"Light Level:\n"
-                f"  Current: {format_value(light_current)} lx\n"
-                f"  24h Max: {format_value(light_max)} lx\n"
-                f"  24h Avg: {format_value(light_avg)} lx\n"
-            )
-        else:
-            light_section = "Light Level:\n  Sensor Offline\n"
+        temp, temp_avg, temp_min, temp_max = metric("Ambient_Temperature_C")
+        humidity, humidity_avg, _, _ = metric("Ambient_Humidity_percent")
+        pressure, pressure_avg, _, _ = metric("Secondary_Pressure_hPa")
+        lux, lux_avg, _, lux_max = metric("Camera_Lux")
+        sensor = "BME280" if pd.notna(recent.get("BME280_Pressure_hPa")) else "BME680 (historical)"
 
         return f"""
 WEATHER STATION SUMMARY
 ======================
 Current Time: {recent['Timestamp'].strftime('%Y-%m-%d %H:%M:%S')}
 
-BMP Temperature:
-  Current: {format_value(bmp_temp_current)}°C ({format_value(bmp_temp_current * 9/5 + 32)}°F)
-  24h Max: {format_value(bmp_temp_max)}°C ({format_value(bmp_temp_max * 9/5 + 32)}°F)
-  24h Min: {format_value(bmp_temp_min)}°C ({format_value(bmp_temp_min * 9/5 + 32)}°F)
-  24h Avg: {format_value(bmp_temp_avg)}°C ({format_value(bmp_temp_avg * 9/5 + 32)}°F)
+Ambient Temperature:
+  Current: {format_value(temp)}°C ({format_value(temp * 9/5 + 32)}°F)
+  24h Max: {format_value(temp_max)}°C
+  24h Min: {format_value(temp_min)}°C
+  24h Avg: {format_value(temp_avg)}°C
 
-{dht_temp_section}
-{humidity_section}
-Pressure:
-  Current: {format_value(pressure_current)} hPa
+Ambient Humidity:
+  Current: {format_value(humidity)}%
+  24h Avg: {format_value(humidity_avg)}%
+
+Pressure ({sensor}):
+  Current: {format_value(pressure)} hPa
   24h Avg: {format_value(pressure_avg)} hPa
 
-{light_section}"""
+Camera Light:
+  Current: {format_value(lux)} lx
+  24h Max: {format_value(lux_max)} lx
+  24h Avg: {format_value(lux_avg)} lx"""
     except Exception as e:
         return f"Error generating weather summary: {str(e)}"
 
@@ -164,6 +173,35 @@ def check_weather_data_age():
         return True, f"ERROR checking weather data age: {str(e)}"
 
 
+def stale_alert_due(now=None):
+    """Allow an immediate outage alert, then no more than one every five hours."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    try:
+        with open(LAST_STALE_ALERT_FILE) as state_file:
+            last_sent = datetime.datetime.fromisoformat(state_file.read().strip())
+        if last_sent.tzinfo is None:
+            last_sent = last_sent.replace(tzinfo=datetime.timezone.utc)
+        return now - last_sent >= datetime.timedelta(hours=STALE_ALERT_INTERVAL_HOURS)
+    except (FileNotFoundError, OSError, ValueError):
+        return True
+
+
+def record_stale_alert(now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    temporary = LAST_STALE_ALERT_FILE + ".tmp"
+    with open(temporary, "w") as state_file:
+        state_file.write(now.isoformat())
+    os.replace(temporary, LAST_STALE_ALERT_FILE)
+
+
+def clear_stale_alert_state():
+    """A recovered stream makes the next distinct outage alert immediately."""
+    try:
+        os.remove(LAST_STALE_ALERT_FILE)
+    except FileNotFoundError:
+        pass
+
+
 def check_daily_summary():
     """Return True if no summary has been sent in the last 12-30 hours."""
     now = datetime.datetime.now()
@@ -187,12 +225,12 @@ def check_daily_summary():
 
 # --- Email / Logging ---
 
-def send_email_with_images(subject, body, email_to=None, image_paths=None):
+def send_email_with_images(subject, body, email_to, config, image_paths=None):
     """Send a plain-text email with optional image attachments."""
     msg = MIMEMultipart()
     msg["Subject"] = subject
-    msg["From"]    = SMTP_USER
-    msg["To"]      = email_to or EMAIL_TO
+    msg["From"]    = config["smtp_user"]
+    msg["To"]      = email_to
     msg.attach(MIMEText(body, "plain"))
 
     for img_path in (image_paths or []):
@@ -207,7 +245,7 @@ def send_email_with_images(subject, body, email_to=None, image_paths=None):
 
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
-            s.login(SMTP_USER, SMTP_PASS)
+            s.login(config["smtp_user"], config["smtp_password"])
             s.send_message(msg)
         return True
     except Exception as e:
@@ -227,25 +265,45 @@ def log_alert(alert_type, message, sent):
 def main():
     print(f"Starting alert check at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
-    sub_emails = get_subscribers()
+    try:
+        config = load_email_config()
+    except RuntimeError as exc:
+        print(f"Email configuration error: {exc}")
+        return 1
+
+    sub_emails = get_subscribers(fallback=config["alert_emails"][:1])
     print(f"Total of email subscribers: {len(sub_emails)}")
 
     # Weather data age alert
     triggered, message = check_weather_data_age()
     if triggered:
-        print(f"WEATHER DATA AGE ALERT: {message}")
-        body = (
-            f"WEATHER STATION DATA ALERT\n"
-            f"=========================\n\n"
-            f"{message}\n\n"
-            f"This may indicate the weather station Raspberry Pi has stopped working.\n\n"
-            f"Generated at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        )
-        sent = False
-        for addr in EMAILS_TO:
-            sent = send_email_with_images("ALERT: Weather Station Data File Age", body, email_to=addr)
-        log_alert("WEATHER_DATA_AGE", message, sent)
+        if stale_alert_due():
+            print(f"WEATHER DATA AGE ALERT: {message}")
+            body = (
+                f"WEATHER STATION DATA ALERT\n"
+                f"=========================\n\n"
+                f"{message}\n\n"
+                f"This may indicate the weather station Raspberry Pi has stopped working.\n\n"
+                f"Generated at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            results = [
+                send_email_with_images(
+                    "ALERT: Weather Station Data File Age", body,
+                    email_to=addr, config=config,
+                )
+                for addr in config["alert_emails"]
+            ]
+            sent = bool(results) and all(results)
+            if sent:
+                record_stale_alert()
+            log_alert("WEATHER_DATA_AGE", message, sent)
+        else:
+            print(
+                f"Weather data remain stale; suppressing repeat alert until "
+                f"{STALE_ALERT_INTERVAL_HOURS:g} hours after the previous alert."
+            )
     else:
+        clear_stale_alert_state()
         print("Weather data file age normal, no alerts.")
 
     # Daily summary
@@ -264,12 +322,16 @@ def main():
         sent = False
         for addr in sub_emails:
             print(addr)
-            sent = send_email_with_images(subject, body, email_to=addr, image_paths=[weather_image])
+            sent = send_email_with_images(
+                subject, body, email_to=addr, config=config,
+                image_paths=[weather_image],
+            )
         log_alert("DAILY_SUMMARY", message, sent)
         print("Daily summary email sent.")
 
     print("Alert check completed.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

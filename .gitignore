@@ -11,6 +11,7 @@ __pycache__/
 *.log
 .server_weather_ingest.lock
 config/log/
+config/storm_alerts.json
 
 # Generated data
 /*.csv
@@ -24,8 +25,21 @@ config/log/
 # Models / large weights
 /*.pt
 /*.pth
+/*.pkl
+/.speciesnet/
 
 # Explicit runtime files
 datetime.txt
 last_daily_summary.txt
+last_stale_alert.txt
 processed_images.json
+
+# Local snapshots, private configuration, and generated videos
+*.before_*
+*.before-*
+*.backup_before_*
+/*.webm
+/.env
+/.env.*
+/*.pem
+/*.key

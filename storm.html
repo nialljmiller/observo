@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Local Storm Outlook | Weather Station</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; background: #b8d4a8; color: #1a1a1a; font: 12pt "Times New Roman", Times, serif; line-height: 1.45; }
+        a { color: #2a5e1e; font-weight: bold; }
+        a:hover { color: #000; background: #d4eac4; }
+        .site-wrapper { width: calc(100% - 28px); max-width: 1180px; margin: 18px auto; border: 3px ridge #4a7a3a; background: #cde3be; box-shadow: 4px 4px 0 rgba(42,90,26,.22); }
+        .page-header { background: #3a6a2a; color: white; padding: 14px 22px; border-bottom: 3px solid #234718; }
+        .page-header h1 { margin: 0; font-size: 24pt; }
+        .page-header p { margin: 3px 0 0; color: #cde3be; font-style: italic; }
+        .page-nav { padding: 7px 12px; background: #dcefd0; border-bottom: 2px solid #6a9a5a; font: 10pt "Courier New", monospace; }
+        .section-bar { padding: 5px 12px; background: #5a8a4a; color: white; border-block: 2px solid #3a6a2a; font-weight: bold; font-size: 13pt; }
+        .content { padding: 14px 18px; background: #eef7e8; }
+        .status { display: grid; grid-template-columns: 1fr auto; gap: 7px 18px; padding: 12px 14px; border: 2px outset #8ab87a; background: #eef7e8; }
+        .status[data-level="watch"] { background: #f5f2c6; border-color: #99904c; }
+        .status[data-level="elevated"] { background: #f3dfb3; border-color: #b56d00; }
+        .status[data-level="possible_storm"], .status[data-level="rapid_deterioration"] { background: #f2c5bd; border-color: #a33b2e; }
+        .status h2 { margin: 0; color: #2a4e1a; }
+        .score { align-self: center; font: bold 16pt "Courier New", monospace; }
+        .status p { margin: 2px 0; }
+        .full { grid-column: 1 / -1; }
+        .notice { margin: 14px 0; padding: 9px 12px; border: 1px solid #6a9a5a; background: #dcefd0; }
+        .official { margin: 14px 0 0; padding: 10px 12px; border: 2px outset #8ab87a; background: #dcefd0; }
+        .official[data-status="active"] { border-color: #a33b2e; background: #f2c5bd; }
+        .official[data-status="likely"] { border-color: #2a5e1e; background: #cfe7c1; }
+        .official[data-status="possible"] { border-color: #b56d00; background: #f3dfb3; }
+        .official h3 { margin: 0 0 4px; color: #2a4e1a; }
+        .official p { margin: 3px 0; }
+        .component-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; margin-top: 12px; }
+        .component { padding: 7px; border: 2px inset #8ab87a; background: #dcefd0; text-align: center; }
+        .component span { display: block; font: bold 13pt "Courier New", monospace; color: #2a4e1a; }
+        .component small { font-size: 9pt; }
+        table { width: 100%; border-collapse: collapse; margin: 10px 0 16px; background: #f4f6f4; }
+        th, td { border: 1px solid #6a9a5a; padding: 6px 8px; text-align: left; vertical-align: top; }
+        th { background: #dcefd0; }
+        .plot { margin: 8px 0 20px; padding: 8px; border: 2px outset #8ab87a; background: #dcefd0; }
+        .plot img { display: block; width: 100%; height: auto; border: 1px solid #4a7a3a; }
+        .plot figcaption { padding: 7px 3px 1px; font-weight: bold; }
+        footer { padding: 9px 14px; border-top: 1px solid #6a9a5a; background: #dcefd0; font-size: 9pt; }
+        @media (max-width: 650px) { .site-wrapper { width: 100%; margin: 0; border-inline: 0; box-shadow: none; } .status { grid-template-columns: 1fr; } .score, .full { grid-column: 1; } .component-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .content { padding: 10px; } }
+    </style>
+    <script>
+        async function loadOutlook() {
+            const panel = document.getElementById('status');
+            try {
+                const response = await fetch('/weather/storm_warning.json', { cache: 'no-store' });
+                if (!response.ok) throw new Error('Outlook unavailable');
+                const value = await response.json();
+                panel.dataset.level = value.level || 'unknown';
+                document.getElementById('headline').textContent = value.headline || 'Local storm outlook';
+                document.getElementById('horizon').textContent = value.horizon || '';
+                document.getElementById('score').textContent = `${Number(value.score).toFixed(0)} / 100`;
+                document.getElementById('evidence').textContent = (value.evidence || []).join(' · ');
+                document.getElementById('updated').textContent = `Updated ${new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value.timestamp))}`;
+                for (const [name, score] of Object.entries(value.components || {})) {
+                    const element = document.getElementById(`component-${name}`);
+                    if (element) element.textContent = Number(score).toFixed(1);
+                }
+                const official = value.official_alerts || {};
+                const officialPanel = document.getElementById('official-status');
+                officialPanel.dataset.status = official.status || 'unavailable';
+                const alerts = Array.isArray(official.active) ? official.active : [];
+                document.getElementById('official-headline').textContent = alerts.length
+                    ? alerts.map(alert => alert.event).join(' · ')
+                    : official.status === 'clear' ? 'No official storm alert is active at the station'
+                    : 'Official alert status unavailable';
+                document.getElementById('official-detail').textContent = alerts.length
+                    ? alerts.map(alert => alert.headline || `${alert.event} until ${new Date(alert.ends).toLocaleTimeString()}`).join(' · ')
+                    : official.error || 'Checked against National Weather Service alerts for the station coordinates.';
+                const learned = value.learned_model || {};
+                document.getElementById('learned-score').textContent = learned.current_probability == null
+                    ? 'Collecting confirmed storm examples'
+                    : `${Number(learned.current_probability).toFixed(1)}% NOAA-match probability`;
+                document.getElementById('learned-detail').textContent = learned.status === 'trained'
+                    ? `Random forest trained from ${learned.samples} snapshots and ${learned.confirmed_warning_events} confirmed warning events. Updated ${learned.last_attempt_date}.`
+                    : `${learned.samples || 0} snapshots available; training starts automatically once both confirmed-warning and quiet examples exist.`;
+            } catch (error) {
+                document.getElementById('headline').textContent = 'Local storm outlook unavailable';
+                document.getElementById('horizon').textContent = 'Measured weather data remain available on the main page.';
+                document.getElementById('score').textContent = '-- / 100';
+            }
+        }
+        async function loadRain() {
+            try {
+                const response = await fetch('/weather/rain_evidence.json', { cache: 'no-store' });
+                if (!response.ok) throw new Error('Rain evidence unavailable');
+                const value = await response.json();
+                const panel = document.getElementById('rain-status');
+                panel.dataset.status = value.level || 'unknown';
+                document.getElementById('rain-headline').textContent = value.headline || 'Local rain evidence';
+                document.getElementById('rain-score').textContent = `${Number(value.score).toFixed(0)} / 100`;
+                document.getElementById('rain-detail').textContent = (value.evidence || []).join(' · ');
+                document.getElementById('rain-approach').textContent = `${value.approach_headline || 'Developing-rain signal unavailable'} · ${Number(value.approach_score || 0).toFixed(0)} / 100`;
+            } catch (error) {
+                document.getElementById('rain-headline').textContent = 'Rain evidence unavailable';
+            }
+        }
+        document.addEventListener('DOMContentLoaded', () => { loadOutlook(); loadRain(); });
+    </script>
+</head>
+<body>
+<main class="site-wrapper">
+    <header class="page-header"><h1>Local Storm Outlook</h1><p>Carrboro, North Carolina · experimental station-only indicators</p></header>
+    <nav class="page-nav"><a href="Weather.html">&#8592; Return to the weather station</a></nav>
+    <div class="section-bar">&#9670; Current Outlook</div>
+    <section class="content">
+        <div class="status" id="status" data-level="unknown" aria-live="polite">
+            <div><h2 id="headline">Loading local storm outlook…</h2><p id="horizon"></p></div>
+            <div class="score" id="score">-- / 100</div>
+            <p class="full" id="evidence"></p><p class="full" id="updated"></p>
+        </div>
+        <div class="component-grid" aria-label="Current storm evidence score components">
+            <div class="component"><span id="component-pressure">--</span><small>Pressure / 50</small></div>
+            <div class="component"><span id="component-humidity">--</span><small>Humidity / 20</small></div>
+            <div class="component"><span id="component-temperature">--</span><small>Temperature / 10</small></div>
+            <div class="component"><span id="component-light">--</span><small>Camera light / 10</small></div>
+            <div class="component"><span id="component-convergence">--</span><small>Convergence / 10</small></div>
+        </div>
+        <div class="official" id="official-status" data-status="unavailable"><h3>Official National Weather Service status</h3><p id="official-headline">Loading official alert status…</p><p id="official-detail"></p></div>
+        <div class="official"><h3>Learned three-hour NOAA-warning signal</h3><p id="learned-score">Loading model status…</p><p id="learned-detail"></p></div>
+        <div class="official" id="rain-status" data-status="unknown"><h3 id="rain-headline">Loading local rain evidence…</h3><p><strong id="rain-score">-- / 100</strong></p><p id="rain-approach"></p><p id="rain-detail"></p></div>
+        <div class="notice"><strong>Important:</strong> the local score is experimental and is not a substitute for official National Weather Service instructions. A single ground station cannot see an approaching storm, and some storms produce little advance pressure signal.</div>
+    </section>
+
+    <div class="section-bar">&#9670; How the Score Works</div>
+    <section class="content">
+        <p>The score summarizes recent changes measured at this station. It is an explainable evidence score, not a neural-network probability. Falling pressure contributes most; rising humidity, rapid temperature change and an unusual daytime light drop add supporting evidence. Agreement between pressure and humidity earns an additional convergence component.</p>
+        <table>
+            <thead><tr><th>Score</th><th>Display</th><th>Meaning</th></tr></thead>
+            <tbody>
+                <tr><td>0–19</td><td>No strong local signal</td><td>Recent station measurements do not show a strong combination of storm indicators.</td></tr>
+                <tr><td>20–39</td><td>Atmospheric change</td><td>At least one measured channel is changing enough to watch.</td></tr>
+                <tr><td>40–59</td><td>Elevated indicators</td><td>Several changes or a substantial pressure tendency are present.</td></tr>
+                <tr><td>60–79</td><td>Possible storm approach</td><td>The local measurements show a strong, converging pattern.</td></tr>
+                <tr><td>80–100</td><td>Rapid deterioration</td><td>Multiple station indicators are changing unusually quickly.</td></tr>
+            </tbody>
+        </table>
+        <table>
+            <thead><tr><th>Component</th><th>Maximum</th><th>Evidence used</th></tr></thead>
+            <tbody>
+                <tr><td>Pressure</td><td>50</td><td>Pressure falls over one and three hours.</td></tr>
+                <tr><td>Humidity</td><td>20</td><td>Relative-humidity rise over one hour.</td></tr>
+                <tr><td>Temperature</td><td>10</td><td>Absolute temperature shift over one hour.</td></tr>
+                <tr><td>Camera light</td><td>10</td><td>Rapid daylight-only light reduction over 30 minutes.</td></tr>
+                <tr><td>Convergence</td><td>10</td><td>Pressure falling while humidity rises.</td></tr>
+            </tbody>
+        </table>
+    </section>
+
+    <div class="section-bar">&#9670; Diagnostic History</div>
+    <section class="content">
+        <figure class="plot"><img loading="lazy" decoding="async" src="/weather/storm_warning_24h.png" alt="Storm outlook score and contributing measurements over 24 hours"><figcaption>Last 24 hours</figcaption></figure>
+        <figure class="plot"><img loading="lazy" decoding="async" src="/weather/storm_warning_7d.png" alt="Storm outlook score and contributing measurements over seven days"><figcaption>Last 7 days</figcaption></figure>
+        <figure class="plot"><img loading="lazy" decoding="async" src="/weather/storm_model_diagnostics.png" alt="Storm model training labels, class counts and learned feature importance"><figcaption>Daily model training diagnostics</figcaption></figure>
+    </section>
+    <div class="section-bar">&#9670; Independent Rain Evidence</div>
+    <section class="content">
+        <figure class="plot"><img loading="lazy" decoding="async" src="/weather/rain_evidence_24h.png" alt="Independent local rain evidence over 24 hours"><figcaption>Rain evidence — last 24 hours</figcaption></figure>
+        <figure class="plot"><img loading="lazy" decoding="async" src="/weather/rain_evidence_7d.png" alt="Independent local rain evidence over seven days"><figcaption>Rain evidence — last 7 days</figcaption></figure>
+    </section>
+    <footer>The history preserves derived local scores separately from official NWS alert records. Plot shading marks periods when the station point was covered by a stored official storm alert.</footer>
+</main>
+</body>
+</html>

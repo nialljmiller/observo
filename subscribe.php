@@ -1,7 +1,8 @@
 <?php
-// Enable error reporting for debugging
+// Log server-side failures without exposing filesystem paths to visitors.
 error_reporting(E_ALL);
-ini_set('display_errors', 1);
+ini_set('display_errors', 0);
+ini_set('log_errors', 1);
 
 // Initialize message variable
 $message = '';
@@ -9,34 +10,44 @@ $success = false;
 
 // Process form submission
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
-    $email = filter_var($_POST['email'], FILTER_SANITIZE_EMAIL);
+    $email = strtolower(trim($_POST['email']));
     
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $message = "Invalid email format";
     } else {
         // Store in the specified directory
-        $subscribers_file = '/media/bigdata/subscribers.txt';
-        
-        // Ensure directory exists
-        if (!file_exists(dirname($subscribers_file))) {
-            mkdir(dirname($subscribers_file), 0755, true);
-        }
-        
-        // Read existing emails
-        $current_emails = file_exists($subscribers_file) ? 
-            file($subscribers_file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [];
-        
-        if (!in_array($email, $current_emails)) {
-            // Try to write to the file
-            if (file_put_contents($subscribers_file, $email . PHP_EOL, FILE_APPEND)) {
-                $message = "Subscribed successfully! You'll receive network alerts.";
-                $success = true;
+        $subscribers_file = '/media/bigdata/.weather_station_private/subscribers.txt';
+        $handle = @fopen($subscribers_file, 'c+');
+
+        if ($handle && flock($handle, LOCK_EX)) {
+            rewind($handle);
+            $contents = stream_get_contents($handle);
+            $current_emails = array_values(array_filter(array_map(
+                fn($value) => strtolower(trim($value)),
+                preg_split('/\R/', $contents ?: '')
+            )));
+
+            if (!in_array($email, $current_emails, true)) {
+                fseek($handle, 0, SEEK_END);
+                $written = fwrite($handle, $email . PHP_EOL);
+                fflush($handle);
+                if ($written !== false) {
+                    $message = "Subscribed successfully! You'll receive weather updates.";
+                    $success = true;
+                }
             } else {
-                $message = "Error: Could not save your subscription. Please try again later.";
+                $message = "You're already subscribed!";
+                $success = true;
             }
-        } else {
-            $message = "You're already subscribed!";
-            $success = true;
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        } elseif ($handle) {
+            fclose($handle);
+        }
+
+        if (!$success && !$message) {
+            error_log('Weather subscription could not update the private subscriber file.');
+            $message = "Could not save your subscription. Please try again later.";
         }
     }
 }

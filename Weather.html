@@ -72,6 +72,27 @@
             color: #e8f0e0;
         }
 
+        .station-status {
+            display: inline-block;
+            margin-top: 7px;
+            padding: 2px 7px;
+            border: 1px solid #d4eac4;
+            background: #294f20;
+            color: #fff;
+            font: bold 9pt "Courier New", Courier, monospace;
+        }
+
+        .station-status::before { content: "● "; }
+        .station-status[data-status="live"] { background: #245d20; }
+        .station-status[data-status="delayed"] { background: #8a6500; }
+        .station-status[data-status="offline"],
+        .station-status[data-status="unavailable"] { background: #8f2f26; }
+
+        .site-wrapper[data-station-status="offline"] .current-temperature,
+        .site-wrapper[data-station-status="unavailable"] .current-temperature {
+            opacity: 0.68;
+        }
+
         @media (max-width: 650px) {
             .page-header {
                 align-items: flex-start;
@@ -142,17 +163,52 @@
             font-size: 12pt;
         }
 
-        .latest-animal {
+        .summary-box.is-stale::before {
+            content: "STALE OBSERVATION — the values and local forecast below are not current.";
+            display: block;
+            margin-bottom: 10px;
+            padding: 5px 8px;
+            border: 1px solid #8f2f26;
+            background: #f2c5bd;
+            color: #5b1e18;
+            font: bold 10pt "Courier New", Courier, monospace;
+        }
+
+        .summary-box.is-stale .forecast-table { opacity: 0.62; }
+
+        .storm-outlook {
             display: grid;
-            grid-template-columns: minmax(220px, 42%) 1fr;
+            grid-template-columns: 1fr auto;
+            gap: 5px 18px;
+            margin: 0 18px 16px;
+            padding: 10px 14px;
+            border: 2px outset #8ab87a;
+            background: #eef7e8;
+        }
+
+        .storm-outlook[data-level="watch"] { background: #f5f2c6; border-color: #99904c; }
+        .storm-outlook[data-level="elevated"] { background: #f3dfb3; border-color: #b56d00; }
+        .storm-outlook[data-level="possible_storm"],
+        .storm-outlook[data-level="rapid_deterioration"] { background: #f2c5bd; border-color: #a33b2e; }
+        .storm-outlook strong { color: #2a4e1a; font-size: 13pt; }
+        .storm-outlook .storm-score { grid-row: span 2; align-self: center; font: bold 12pt "Courier New", monospace; }
+        .storm-outlook p { margin: 1px 0; }
+        .storm-outlook .storm-detail { grid-column: 1 / -1; font-size: 9.5pt; }
+
+        .highlights-panel {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 16px;
-            align-items: center;
             margin: 0 18px 18px;
             padding: 9px;
             border: 2px outset #8ab87a;
             background-color: #dcefd0;
         }
 
+        .visitor-column,
+        .hourly-highlight { min-width: 0; }
+
+        .latest-animal { display: block; }
         .latest-animal[hidden] { display: none; }
 
         .latest-animal img {
@@ -169,6 +225,42 @@
         }
 
         .latest-animal p { margin: 4px 0; }
+
+        .latest-animal div { padding: 9px 4px 0; }
+
+        .animal-placeholder {
+            min-height: 240px;
+            display: grid;
+            place-items: center;
+            padding: 18px;
+            border: 1px inset #8ab87a;
+            text-align: center;
+            color: #365c2b;
+            background: #eef7e8;
+        }
+
+        .animal-placeholder[hidden] { display: none; }
+
+        .hourly-highlight {
+            margin: 0;
+            padding: 0;
+        }
+
+        .hourly-highlight img,
+        .hourly-highlight video {
+            display: block;
+            width: 100%;
+            height: auto;
+            border: 1px solid #4a7a3a;
+        }
+
+        .hourly-highlight figcaption {
+            padding: 7px 4px 0;
+            text-align: center;
+            color: #2a4e1a;
+            font-size: 11pt;
+            font-weight: bold;
+        }
 
         /* ===== PLOTS SECTION ===== */
         .plots-section {
@@ -372,7 +464,7 @@
             }
 
             .summary-box,
-            .latest-animal,
+            .highlights-panel,
             .info-card,
             .links-row,
             .subscribe-block {
@@ -381,7 +473,7 @@
                 padding: 11px 12px;
             }
 
-            .latest-animal {
+            .highlights-panel {
                 grid-template-columns: minmax(0, 1fr);
             }
 
@@ -407,7 +499,7 @@
     <script>
         async function loadSmallAverages() {
             try {
-                const response = await fetch('/bigdata/weather_station/small_summary.html', { cache: 'no-store' });
+                const response = await fetch('/weather/small_summary.html', { cache: 'no-store' });
                 if (!response.ok) throw new Error('Network response was not ok');
                 const html = await response.text();
                 document.getElementById('small-averages').innerHTML = html;
@@ -415,6 +507,7 @@
                 // small_summary.html contains a row labelled "Temperature".
                 // Use that same value for the large header display.
                 const doc = new DOMParser().parseFromString(html, 'text/html');
+                updateStationStatus(doc.body.dataset.observationTimestamp);
                 let temperatureText = '';
 
                 for (const row of doc.querySelectorAll('tr')) {
@@ -436,48 +529,130 @@
                     document.getElementById('current-temp-f').textContent = `${f.toFixed(1)} °F`;
                 }
             } catch (error) {
+                updateStationStatus(null);
                 console.error('Error loading small averages:', error);
+            }
+        }
+
+        function updateStationStatus(timestamp) {
+            const wrapper = document.querySelector('.site-wrapper');
+            const panel = document.querySelector('.summary-box');
+            const indicator = document.getElementById('station-status');
+            const observed = timestamp ? new Date(timestamp) : null;
+            const ageMinutes = observed && !Number.isNaN(observed.getTime())
+                ? Math.max(0, (Date.now() - observed.getTime()) / 60000)
+                : null;
+
+            let status = 'unavailable';
+            let label = 'STATUS UNAVAILABLE';
+            if (ageMinutes !== null && ageMinutes <= 15) {
+                status = 'live';
+                label = `LIVE — updated ${Math.max(0, Math.floor(ageMinutes))} min ago`;
+            } else if (ageMinutes !== null && ageMinutes <= 60) {
+                status = 'delayed';
+                label = `DELAYED — updated ${Math.floor(ageMinutes)} min ago`;
+            } else if (ageMinutes !== null) {
+                status = 'offline';
+                const hours = ageMinutes / 60;
+                label = `OFFLINE — last update ${hours < 24 ? `${hours.toFixed(1)} hr` : `${Math.floor(hours / 24)} day`} ago`;
+            }
+
+            wrapper.dataset.stationStatus = status;
+            indicator.dataset.status = status;
+            indicator.textContent = label;
+            panel.classList.toggle('is-stale', status === 'offline' || status === 'unavailable');
+            if (observed) {
+                indicator.title = `Latest station observation: ${new Intl.DateTimeFormat('en-US', {
+                    timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'long'
+                }).format(observed)}`;
+            } else {
+                indicator.removeAttribute('title');
             }
         }
 
         async function loadLatestAnimal() {
             try {
-                const response = await fetch('/bigdata/weather_station/images/birds/latest_detection.json', { cache: 'no-store' });
+                const response = await fetch('/weather/images/birds/latest_detection.json', { cache: 'no-store' });
                 if (!response.ok) return;
                 const detection = await response.json();
                 if (!detection.detections || !detection.detections.length) return;
 
                 const card = document.getElementById('latest-animal');
                 const best = [...detection.detections].sort((a, b) => b.detector_confidence - a.detector_confidence)[0];
+                if (Number(best.detector_confidence) < 0.55) {
+                    card.hidden = true;
+                    document.getElementById('animal-placeholder').hidden = false;
+                    return;
+                }
                 const species = (best.species || 'animal').replaceAll('_', ' ');
                 const detectedAt = new Intl.DateTimeFormat('en-US', {
                     timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short'
                 }).format(new Date(detection.timestamp));
                 document.getElementById('latest-animal-name').textContent = species.replace(/\b\w/g, c => c.toUpperCase());
                 document.getElementById('latest-animal-time').textContent = detectedAt;
-                document.getElementById('latest-animal-confidence').textContent = `${Math.round(best.detector_confidence * 100)}% detection confidence`;
+                const detectionConfidence = `${Math.round(best.detector_confidence * 100)}% animal detection confidence`;
+                const speciesConfidence = best.species && best.species !== 'animal'
+                    ? `; ${Math.round(Number(best.species_confidence || 0) * 100)}% species confidence`
+                    : '';
+                document.getElementById('latest-animal-confidence').textContent = detectionConfidence + speciesConfidence;
                 document.getElementById('latest-animal-image').src = `${detection.image_url}?t=${encodeURIComponent(detection.timestamp)}`;
                 card.hidden = false;
+                document.getElementById('animal-placeholder').hidden = true;
             } catch (error) {
                 console.error('Error loading latest wildlife detection:', error);
             }
         }
+
+        async function loadStormOutlook() {
+            const panel = document.getElementById('storm-outlook');
+            try {
+                const response = await fetch('/weather/storm_warning.json', { cache: 'no-store' });
+                if (!response.ok) throw new Error('Storm outlook is unavailable');
+                const outlook = await response.json();
+                panel.dataset.level = outlook.level || 'unknown';
+                document.getElementById('storm-headline').textContent = outlook.headline || 'Local storm outlook';
+                document.getElementById('storm-horizon').textContent = outlook.horizon || '';
+                document.getElementById('storm-score').textContent = Number.isFinite(Number(outlook.score))
+                    ? `${Number(outlook.score).toFixed(0)} / 100`
+                    : '-- / 100';
+                const evidence = Array.isArray(outlook.evidence) ? outlook.evidence.slice(0, 2) : [];
+                const official = outlook.official_alerts || {};
+                const active = Array.isArray(official.active) ? official.active : [];
+                const officialText = active.length
+                    ? `Official: ${active.map(alert => alert.event).join(', ')}`
+                    : official.status === 'clear' ? 'No official NWS storm alert at the station' : '';
+                const learned = outlook.learned_model || {};
+                const learnedText = learned.current_probability == null
+                    ? '' : `Learned 3-hour warning signal: ${Number(learned.current_probability).toFixed(1)}%`;
+                document.getElementById('storm-evidence').textContent = [...evidence, learnedText, officialText].filter(Boolean).join(' · ');
+            } catch (error) {
+                panel.dataset.level = 'unknown';
+                document.getElementById('storm-headline').textContent = 'Local storm outlook unavailable';
+                document.getElementById('storm-horizon').textContent = 'Measured conditions remain available below.';
+                document.getElementById('storm-score').textContent = '-- / 100';
+                document.getElementById('storm-evidence').textContent = '';
+                console.error('Error loading local storm outlook:', error);
+            }
+        }
         document.addEventListener('DOMContentLoaded', () => {
             loadSmallAverages();
+            loadStormOutlook();
             loadLatestAnimal();
             setInterval(loadSmallAverages, 60000);
+            setInterval(loadStormOutlook, 60000);
             setInterval(loadLatestAnimal, 60000);
         });
     </script>
 </head>
 <body>
-<div class="site-wrapper">
+<div class="site-wrapper" data-station-status="unavailable">
 
     <!-- HEADER -->
     <div class="page-header">
         <div class="header-title">
             <h1>Weather Station</h1>
             <p>Carrboro, North Carolina</p>
+            <div class="station-status" id="station-status" data-status="unavailable" aria-live="polite">CHECKING STATUS</div>
         </div>
         <div class="current-temperature" aria-label="Current temperature">
             <span class="temp-label">Current temperature</span>
@@ -488,7 +663,9 @@
 
     <nav class="page-nav" aria-label="Page sections">
         <a href="#conditions">Conditions</a>
+        <a href="storm.html">Storm outlook</a>
         <a href="#weather-plots">Weather plots</a>
+        <a href="#thermodynamics">Weather state space</a>
         <a href="#setup">About</a>
         <a href="#data">Data &amp; images</a>
         <a href="#subscribe">Subscribe</a>
@@ -500,44 +677,76 @@
     <div class="summary-box">
         <div id="small-averages"></div>
     </div>
-    <article class="latest-animal" id="latest-animal" hidden>
-        <a href="bird_image_viewer.html"><img id="latest-animal-image" alt="Most recently detected animal"></a>
+    <aside class="storm-outlook" id="storm-outlook" data-level="unknown" aria-live="polite">
         <div>
-            <h2>Latest visitor: <span id="latest-animal-name">Animal</span></h2>
-            <p id="latest-animal-time"></p>
-            <p id="latest-animal-confidence"></p>
-            <p><a href="bird_image_viewer.html">View all wildlife detections &#8594;</a></p>
+            <strong id="storm-headline">Loading local storm outlook…</strong>
+            <p id="storm-horizon">Experimental station-only indicators for the next few hours.</p>
         </div>
-    </article>
+        <div class="storm-score" id="storm-score">-- / 100</div>
+        <p class="storm-detail" id="storm-evidence"></p>
+        <p class="storm-detail"><a href="storm.html">Open the local storm outlook and diagnostic plots &#8594;</a></p>
+    </aside>
+    <div class="highlights-panel" aria-label="Latest wildlife and hourly camera timelapse">
+        <div class="visitor-column">
+            <div class="animal-placeholder" id="animal-placeholder">Watching for the next wildlife visitor…</div>
+            <article class="latest-animal" id="latest-animal" hidden>
+                <a href="bird_image_viewer.html"><img id="latest-animal-image" alt="Most recently detected animal"></a>
+                <div>
+                    <h2>Latest visitor: <span id="latest-animal-name">Animal</span></h2>
+                    <p id="latest-animal-time"></p>
+                    <p id="latest-animal-confidence"></p>
+                    <p><a href="bird_image_viewer.html">View all wildlife detections &#8594;</a></p>
+                </div>
+            </article>
+        </div>
+        <figure class="hourly-highlight">
+            <video controls autoplay muted loop playsinline preload="metadata" aria-label="Hourly weather-camera timelapse"><source src="/weather/hourly_timelapse.webm" type="video/webm">Your browser does not support WebM video.</video>
+            <figcaption>Hourly Camera Timelapse</figcaption>
+        </figure>
+    </div>
 
     <!-- PLOTS -->
     <div class="section-bar" id="weather-plots">&#9670; Weather Plots</div>
     <div class="plots-section">
         <p class="plot-hint">Click any image to view it at full size.</p>
-        <figure class="plot-card featured"><a href="/bigdata/weather_station/hourly_timelapse.gif" target="_blank"><img src="/bigdata/weather_station/hourly_timelapse.gif" alt="Hourly weather-camera timelapse"></a><figcaption>Hourly Camera Timelapse</figcaption></figure>
-        <figure class="plot-card"><a href="/bigdata/weather_station/weather_plot_1_hour.png" target="_blank"><img src="/bigdata/weather_station/weather_plot_1_hour.png" alt="Weather plots for the last hour"></a><figcaption>Last Hour</figcaption></figure>
-        <figure class="plot-card"><a href="/bigdata/weather_station/weather_plot_1_day.png" target="_blank"><img src="/bigdata/weather_station/weather_plot_1_day.png" alt="Weather plots for the last day"></a><figcaption>Last Day</figcaption></figure>
-        <figure class="plot-card"><a href="/bigdata/weather_station/weather_plot_1_week.png" target="_blank"><img src="/bigdata/weather_station/weather_plot_1_week.png" alt="Weather plots for the last week"></a><figcaption>Last Week</figcaption></figure>
-        <figure class="plot-card"><a href="/bigdata/weather_station/weather_plot_1_month.png" target="_blank"><img src="/bigdata/weather_station/weather_plot_1_month.png" alt="Weather plots for the last month"></a><figcaption>Last Month</figcaption></figure>
-        <figure class="plot-card"><a href="/bigdata/weather_station/images/latest.jpg" target="_blank"><img src="/bigdata/weather_station/images/latest.jpg" alt="Latest weather-station camera image"></a><figcaption>Latest Camera Image</figcaption></figure>
-        <figure class="plot-card"><a href="/bigdata/weather_station/daily_timelapse.gif" target="_blank"><img src="/bigdata/weather_station/daily_timelapse.gif" alt="Daily weather-camera timelapse"></a><figcaption>Daily Camera Timelapse</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/weather_plot_10_minutes.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/weather_plot_10_minutes.png" alt="Measured weather quantities for the last 10 minutes"></a><figcaption>Measurements — Last 10 Minutes</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/derived_plot_10_minutes.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/derived_plot_10_minutes.png" alt="Derived weather quantities for the last 10 minutes"></a><figcaption>Derived Quantities — Last 10 Minutes</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/weather_plot_1_hour.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/weather_plot_1_hour.png" alt="Measured weather quantities for the last hour"></a><figcaption>Measurements — Last Hour</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/derived_plot_1_hour.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/derived_plot_1_hour.png" alt="Derived weather quantities for the last hour"></a><figcaption>Derived Quantities — Last Hour</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/weather_plot_1_day.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/weather_plot_1_day.png" alt="Measured weather quantities for the last day"></a><figcaption>Measurements — Last Day</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/derived_plot_1_day.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/derived_plot_1_day.png" alt="Derived weather quantities for the last day"></a><figcaption>Derived Quantities — Last Day</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/weather_plot_1_week.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/weather_plot_1_week.png" alt="Measured weather quantities for the last week"></a><figcaption>Measurements — Last Week</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/derived_plot_1_week.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/derived_plot_1_week.png" alt="Derived weather quantities for the last week"></a><figcaption>Derived Quantities — Last Week</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/weather_plot_1_month.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/weather_plot_1_month.png" alt="Measured weather quantities for the last month"></a><figcaption>Measurements — Last Month</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/derived_plot_1_month.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/derived_plot_1_month.png" alt="Derived weather quantities for the last month"></a><figcaption>Derived Quantities — Last Month</figcaption></figure>
+        <figure class="plot-card"><a href="/weather/images/latest.jpg" target="_blank"><img loading="lazy" decoding="async" src="/weather/images/latest_thumbnail.jpg" alt="Latest weather-station camera image"></a><figcaption>Latest Camera Image — click for full resolution</figcaption></figure>
+        <figure class="plot-card"><video controls muted loop playsinline preload="none" poster="/weather/images/latest_thumbnail.jpg" style="display:block;width:100%;height:auto;" aria-label="Daily weather-camera timelapse"><source src="/weather/daily_timelapse.webm" type="video/webm">Your browser does not support WebM video.</video><figcaption>Daily Camera Timelapse — press play to load</figcaption></figure>
+    </div>
+
+    <div class="section-bar" id="thermodynamics">&#9670; Weather State Space</div>
+    <div class="info-card">
+        <p>Temperature, relative humidity, and pressure measured together over the last 30 days. Color runs from older to newer readings; the red star is the latest.</p>
+        <video controls muted loop playsinline preload="none" style="display:block;width:100%;height:auto;border:1px solid #4a7a3a;" aria-label="Rotating three-dimensional plot of weather-station temperature, relative humidity, and pressure over the latest 30 days"><source src="/weather/thermodynamic_state_space.webm" type="video/webm">Your browser does not support WebM video.</video>
+        <p>This is a view of covariance in the local weather, not an ideal-gas-law fit. <em>PV = nRT</em> reduces to <em>P ∝ T</em> only when the amount and volume of gas are fixed; the open atmosphere satisfies neither condition.</p>
     </div>
 
     <!-- ABOUT THE SETUP -->
     <div class="section-bar" id="setup">&#9670; About This Setup</div>
     <div class="info-card">
-        <p>A Raspberry Pi records the local weather conditions and camera images:</p>
+        <p>A Raspberry Pi records local conditions with independently monitored sensors. Missing hardware produces gaps in its own trace without stopping the other measurements:</p>
         <ul>
-            <li><strong>Temperature &amp; Humidity (DHT22 / AM2302)</strong> &mdash; Measures ambient air temperature and relative humidity.</li>
-            <li><strong>Camera (OV5647)</strong> &mdash; Captures the site in daylight and low light using adaptive day, twilight, and night imaging.</li>
-            <li><strong>Barometric Pressure</strong> &mdash; A pressure sensor will be added; the data pipeline already has separate fields for pressure and its temperature measurement.</li>
+            <li><strong>Auto-discovered DHT22 / AM2302 sensors</strong> &mdash; Two are currently installed. Individual traces are identified by BCM GPIO, while the headline reading uses their ensemble median.</li>
+            <li><strong>BME280 (I²C 0x77)</strong> &mdash; Measures temperature, relative humidity, and barometric pressure. The displayed altitude is derived from pressure using the configured sea-level reference; it is not directly measured.</li>
+            <li><strong>Historical compatibility</strong> &mdash; Earlier BME680 measurements remain preserved in the downloadable station history.</li>
+            <li><strong>Camera (Sony IMX477, 4056&times;3040)</strong> &mdash; Replaced the OV5647 on 15 September 2026. Camera-derived lux spans separate hardware/calibration eras across that boundary.</li>
         </ul>
 
         <table class="spec-table">
-            <tr><td>DHT22 polling interval</td><td>Every 5 seconds</td></tr>
+            <tr><td>Direct measurements</td><td>Temperature and humidity from each available DHT22; temperature, humidity, and pressure from the BME280</td></tr>
+            <tr><td>Derived measurement</td><td>BME280 altitude from pressure and a 1013.25 hPa sea-level reference</td></tr>
             <tr><td>Weather data block</td><td>Every 30 seconds</td></tr>
             <tr><td>Data sent to server</td><td>Every 5 minutes</td></tr>
-            <tr><td>Forecast model</td><td>Enabled after sufficient new station data are collected</td></tr>
+            <tr><td>Forecast model</td><td>Temperature and humidity forecasts through five hours, updated from accumulated station data</td></tr>
         </table>
 
         <p style="margin-top: 12px;">Source code: <a href="https://github.com/nialljmiller/weather_station" target="_blank">github.com/nialljmiller/weather_station</a></p>
@@ -546,7 +755,7 @@
     <!-- LINKS -->
     <div class="section-bar" id="data">&#9670; Data &amp; Images</div>
     <div class="links-row">
-        <a href="/bigdata/weather_station/all_data.csv" download>&#8595; Download all weather data (.csv)</a>
+        <a href="/weather/all_data.csv" download>&#8595; Download all weather data (.csv)</a>
         <a href="image_viewer.html" target="_blank">&#9654; View all images</a>
         <a href="bird_image_viewer.html" target="_blank">&#9654; View wildlife detections</a>
         <a href="training.html" target="_blank">&#9654; View training stats</a>
@@ -562,14 +771,22 @@
         </form>
     </div>
 
+    <!-- FORECAST TRAINING DIAGNOSTICS -->
+    <div class="section-bar" id="forecast-diagnostics">&#9670; Forecast Training Diagnostics</div>
+    <div class="plots-section">
+        <p class="plot-hint">Experimental five-minute forecasts are retrained every six hours.</p>
+        <figure class="plot-card featured"><a href="training.html"><img loading="lazy" decoding="async" src="/weather/forecast_loss_plot.png" alt="Open forecast training details: TCN training and validation loss by epoch"></a><figcaption><a href="training.html">TCN Training &amp; Validation Loss — Open Details</a></figcaption></figure>
+        <p class="plot-hint"><a href="training.html">Open all forecast plots, model leaderboard, descriptions, and validation metrics &#8594;</a></p>
+    </div>
+
     <!-- RASPBERRY PI HEALTH -->
     <div class="section-bar" id="pi-health">&#9670; Raspberry Pi Health</div>
     <div class="plots-section">
-        <figure class="plot-card featured"><a href="/bigdata/weather_station/pi_system_stats_plot.png" target="_blank"><img src="/bigdata/weather_station/pi_system_stats_plot.png" alt="Raspberry Pi CPU usage, memory usage, CPU temperature, disk space, and throttling history"></a><figcaption>CPU, Memory, Temperature, Disk Space &amp; Throttling History</figcaption></figure>
+        <figure class="plot-card featured"><a href="/weather/pi_system_stats_plot.png" target="_blank"><img loading="lazy" decoding="async" src="/weather/pi_system_stats_plot.png" alt="Raspberry Pi CPU usage, memory usage, CPU temperature, disk space, and throttling history"></a><figcaption>CPU, Memory, Temperature, Disk Space &amp; Throttling History</figcaption></figure>
     </div>
 
     <div class="page-footer">
-        <a href="index.html">&#8592; Back to nialljmiller.com</a>
+        <a href="https://nialljmiller.com/">&#8592; Back to nialljmiller.com</a>
     </div>
 
 </div>

@@ -7,8 +7,64 @@ import datetime
 import threading
 import logging
 import signal
+from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+
+BASE_DIR = Path("/media/bigdata/weather_station")
+PROCESSING_POLL_SECONDS = 30
+
+
+def secure_runtime_permissions():
+    """Keep application source and private runtime files out of Apache's reach."""
+    private_patterns = ("*.py", "*.sh", "*.log", "*.pkl", "*.pt", "*.pth")
+    for pattern in private_patterns:
+        for path in BASE_DIR.glob(pattern):
+            try:
+                path.chmod(0o600)
+            except OSError as exc:
+                logging.warning("Could not restrict %s: %s", path, exc)
+    for path in BASE_DIR.rglob("*.py[co]"):
+        try:
+            path.chmod(0o600)
+        except OSError as exc:
+            logging.warning("Could not restrict %s: %s", path, exc)
+    private_config = BASE_DIR / "config" / "storm_alerts.json"
+    if private_config.exists():
+        try:
+            private_config.chmod(0o600)
+        except OSError as exc:
+            logging.warning("Could not restrict %s: %s", private_config, exc)
+
+
+def _file_signature(path):
+    try:
+        stat = Path(path).stat()
+        return stat.st_mtime_ns, stat.st_size
+    except FileNotFoundError:
+        return None
+
+
+def _latest_camera_signature():
+    generated_names = {"latest.jpg", "latest_thumbnail.jpg"}
+    images = [
+        p for p in (BASE_DIR / "images").glob("*.jpg")
+        if p.name not in generated_names
+    ]
+    if not images:
+        return None
+    latest = max(images, key=lambda path: path.stat().st_mtime_ns)
+    stat = latest.stat()
+    return latest.name, stat.st_mtime_ns, stat.st_size
+
+
+def processing_input_signature():
+    """Only inputs that can change generated weather products."""
+    return (
+        _file_signature(BASE_DIR / "all_data.csv"),
+        _file_signature(BASE_DIR / "all_system_data.csv"),
+        _latest_camera_signature(),
+    )
 
                    
 def run_script_with_timeout(cmd, timeout_seconds):
@@ -74,10 +130,8 @@ def run_git_commit():
         kill_zombie_processes()
 
         # Wait before restarting
-        for remaining in range(retry_time, 0, -1):
-            print(f"Restarting git auto-commit in {remaining} seconds...", end="\r", flush=True)
-            time.sleep(1)
-        print("Restarting now!                               ")
+        logging.info("Next git supervisor restart in %d seconds", retry_time)
+        time.sleep(retry_time)
 
 
 def run_email_alerts():
@@ -101,12 +155,7 @@ def run_email_alerts():
         clean_ram()
         kill_zombie_processes()
 
-        # Countdown timer before next run
-        for remaining in range(wait_time, 0, -1):
-            if remaining % 60 == 0:  # Only print every minute to reduce console spam
-                print(f"Next email alert check in {remaining//60} minutes...", end="\r", flush=True)
-            time.sleep(1)
-        print("Running email alerts now!        ") 
+        time.sleep(wait_time)
 
 
 
@@ -132,10 +181,7 @@ def run_ingest():
         clean_ram()
         kill_zombie_processes()
 
-        for remaining in range(retry_time, 0, -1):
-            print(f"Restarting weather ingest in {remaining} seconds...", end="\r", flush=True)
-            time.sleep(1)
-        print("Restarting now!                               ")
+        time.sleep(retry_time)
 
 
 def plant_plot():
@@ -154,10 +200,7 @@ def plant_plot():
         clean_ram()
         kill_zombie_processes()
 
-        for remaining in range(retry_time, 0, -1):
-            print(f"Restarting plant plot in {remaining} seconds...", end="\r", flush=True)
-            time.sleep(1)
-        print("Restarting now!                               ")
+        time.sleep(retry_time)
 
 
 def plant_ingest():
@@ -176,30 +219,24 @@ def plant_ingest():
         clean_ram()
         kill_zombie_processes()
 
-        for remaining in range(retry_time, 0, -1):
-            print(f"Restarting plant ingest in {remaining} seconds...", end="\r", flush=True)
-            time.sleep(1)
-        print("Restarting now!                               ")
+        time.sleep(retry_time)
 
 
 def run_processing():
-    """Runs the weather processing script in a loop."""
+    """Run processing initially and thereafter only when an input changes."""
     processing_timeout = 1800  # 30 minutes
+    last_processed_signature = None
     while True:
+        current_signature = processing_input_signature()
+        if current_signature == last_processed_signature:
+            time.sleep(PROCESSING_POLL_SECONDS)
+            continue
+        attempted_signature = current_signature
         try:
             run_script_with_timeout(["python", "server_weather_processing.py"], processing_timeout)
-            proc_retry_time = 120
-
-            current_time = datetime.datetime.now()
-            start_time = current_time + datetime.timedelta(seconds=proc_retry_time)
-
-            logging.info(
-                f"Weather processing complete!!!!!\n\n"
-                f"\tCurrent time: {current_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                f"\tSleeping for {proc_retry_time / 60:.2f} mins...\n"
-                f"\tWill start again at: {start_time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                f"============================================================================================="
-            )
+            last_processed_signature = attempted_signature
+            proc_retry_time = PROCESSING_POLL_SECONDS
+            logging.info("Weather processing complete; waiting for changed inputs")
         except subprocess.CalledProcessError as e:
             proc_retry_time = 5
             logging.error(f"Processing script crashed with exit code {e.returncode}. Restarting in {proc_retry_time} seconds...")
@@ -216,13 +253,11 @@ def run_processing():
         clean_ram()
         kill_zombie_processes()
 
-        for remaining in range(proc_retry_time, 0, -1):
-            print(f"Restarting weather processing in {remaining} seconds...", end="\r", flush=True)
-            time.sleep(1)
-        print("Restarting now!                               ")
+        time.sleep(proc_retry_time)
 
 
 if __name__ == "__main__":
+    secure_runtime_permissions()
     # Create threads for each process
     threads = [
         threading.Thread(target=run_ingest),

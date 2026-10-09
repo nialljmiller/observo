@@ -1,59 +1,222 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>RNN Stats</title>
-    <link rel="stylesheet" type="text/css" href="styles.css">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Weather Forecast Validation</title>
+    <link rel="stylesheet" href="styles.css">
     <style>
-        /* Style for the page */
-        body {
-            font-family: Arial, sans-serif;
-            margin: 20px;
-        }
-
-        h1, h2 {
-            text-align: center;
-        }
-
-        table {
-            width: 100%;
-            border-collapse: collapse;
-            margin-bottom: 20px;
-        }
-
-        table, th, td {
-            border: 1px solid black;
-        }
-
-        th, td {
-            padding: 10px;
-            text-align: center;
-        }
-
-        img {
-            display: block;
-            margin: 20px auto;
-            max-width: 100%;
-        }
-
-        .text-block {
-            text-align: center;
-            margin: 10px 0;
-        }
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        main { max-width: 1100px; margin: auto; }
+        h1, h2 { text-align: center; }
+        table { width: 100%; border-collapse: collapse; margin: 18px 0 28px; }
+        th, td { border: 1px solid #aaa; padding: 9px; text-align: right; }
+        th:first-child, td:first-child { text-align: left; }
+        .status { padding: 18px; border-radius: 6px; background: #f3f5f6; text-align: center; }
+        .note { color: #555; line-height: 1.5; }
+        .plot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin: 24px 0; }
+        figure { margin: 0; padding: 9px; border: 1px solid #aaa; background: #f7f8f6; }
+        figure img { display: block; width: 100%; height: auto; }
+        figcaption { padding: 8px 4px 2px; text-align: center; font-weight: bold; }
+        .table-scroll { overflow-x: auto; }
+        .model-guide { min-width: 760px; font-size: 11pt; }
+        .model-guide th, .model-guide td { vertical-align: top; text-align: left; line-height: 1.35; }
+        .model-guide thead th { background: #dcefd0; text-align: center; }
+        .model-name { white-space: nowrap; font-weight: bold; }
+        .swatch { display: inline-block; width: 14px; height: 14px; margin-right: 6px; border: 1px solid #333; vertical-align: -2px; }
+        .selection-guide { border: 1px solid #888; background: #f7f8f6; padding: 10px 20px; line-height: 1.5; }
+        .selection-guide li { margin: 8px 0; }
+        .equation { font-family: "Courier New", monospace; white-space: nowrap; }
+        .glossary { font-size: 10pt; }
+        .glossary th { background: #dcefd0; text-align: center; }
+        .glossary td { vertical-align: top; text-align: left; line-height: 1.4; }
+        .glossary td:first-child { width: 20%; font-weight: bold; white-space: nowrap; }
+        @media (max-width: 720px) { .plot-grid { grid-template-columns: 1fr; } }
     </style>
 </head>
 <body>
+<main>
+    <h1>Weather Forecast Validation</h1>
+    <p class="note">Models predict temperature and relative humidity directly every five minutes through +5 hours. Training starts with the first complete examples and repeats every six hours. Early scores are experimental and become more representative as the station observes more weather.</p>
+    <div class="status" id="status">Loading forecast status…</div>
+    <h2>Forecast plots</h2>
+    <div class="plot-grid">
+        <figure><a href="/weather/forecast_loss_plot.png"><img loading="lazy" decoding="async" src="/weather/forecast_loss_plot.png" alt="TCN training and validation loss"></a><figcaption>TCN Training &amp; Validation Loss</figcaption></figure>
+        <figure><a href="/weather/forecast_diagnostic_10h.png"><img loading="lazy" decoding="async" src="/weather/forecast_diagnostic_10h.png" alt="Observed and forecast weather over ten hours"></a><figcaption>Five Hours Observed + Five Hours Forecast</figcaption></figure>
+        <figure><a href="/weather/forecast_model_leaderboard.png"><img loading="lazy" decoding="async" src="/weather/forecast_model_leaderboard.png" alt="Model leaderboard changing over time"></a><figcaption>Live Model Leaderboard Over Time</figcaption></figure>
+        <figure><a href="/weather/forecast_verification_skill.png"><img loading="lazy" decoding="async" src="/weather/forecast_verification_skill.png" alt="Forecast error and bias by model and horizon"></a><figcaption>Error &amp; Bias by Horizon</figcaption></figure>
+        <figure><a href="/weather/forecast_verification_scatter.png"><img loading="lazy" decoding="async" src="/weather/forecast_verification_scatter.png" alt="Predicted versus observed values"></a><figcaption>Predicted Versus Observed</figcaption></figure>
+        <figure><a href="/weather/forecast_interval_coverage.png"><img loading="lazy" decoding="async" src="/weather/forecast_interval_coverage.png" alt="Forecast interval coverage by horizon"></a><figcaption>Uncertainty-Interval Calibration</figcaption></figure>
+    </div>
+    <h2>Models in the competition</h2>
+    <p class="note">The same model colors are used in every comparison plot: blue for Persistence, green for Same-time-yesterday, orange for Ridge, purple for Trees, and red for TCN.</p>
+    <div class="table-scroll">
+    <table class="model-guide">
+        <thead><tr><th>Model</th><th>How it works</th></tr></thead>
+        <tbody>
+        <tr><td class="model-name"><span class="swatch" style="background:#1f77b4"></span>Persistence</td><td>This is the simplest possible forecast. The latest measured temperature and humidity are copied unchanged into every five-minute forecast time through five hours. If the station currently reads 20&nbsp;°C and 60% RH, Persistence predicts 20&nbsp;°C and 60% RH at every future time. It requires no training and supplies the baseline against which every other model is scored.</td></tr>
+        <tr><td class="model-name"><span class="swatch" style="background:#2ca02c"></span>Same-time-yesterday</td><td>This model looks back exactly one day and reuses the observed path from the corresponding clock times. For a forecast issued at noon, its 3:00&nbsp;PM prediction is yesterday's 3:00&nbsp;PM observation. It represents the repeating daily heating and cooling cycle without learning fitted parameters.</td></tr>
+        <tr><td class="model-name"><span class="swatch" style="background:#ff7f0e"></span>Ridge regression</td><td>Ridge fits a separate regularized linear equation for every future temperature and humidity target. Its inputs summarize the recent 12 hours: current sensor readings, changes over several lags, rolling averages, rolling variability, pressure tendency, camera light, gas response, sensor disagreement, derived moisture quantities, and cyclical clock features. The regularization penalty shrinks unstable coefficients when several inputs describe nearly the same physical behavior.</td></tr>
+        <tr><td class="model-name"><span class="swatch" style="background:#9467bd"></span>Gradient-boosted trees</td><td>This model builds a sequence of shallow decision trees for each future target. The first tree makes a rough prediction; each later tree concentrates on correcting the residual errors left by the earlier trees. It receives the same engineered 12-hour summary as Ridge, but can express nonlinear rules and interactions—for example, a temperature trend behaving differently under bright light and falling pressure than under darkness and steady pressure.</td></tr>
+        <tr><td class="model-name"><span class="swatch" style="background:#d62728"></span>Temporal convolutional network (TCN)</td><td>The TCN is the PyTorch neural model. Instead of receiving only summary statistics, it reads every five-minute feature vector across the complete preceding 12-hour sequence. Dilated one-dimensional convolutions examine patterns at progressively wider time scales. The network then emits all 60 temperature changes and all 60 humidity changes directly in one pass, covering every five-minute point through five hours without feeding its own predictions back into itself.</td></tr>
+        </tbody>
+    </table>
+    </div>
+    <h2>How the displayed winner is selected</h2>
+    <ol class="selection-guide">
+        <li>The available chronological examples are divided into an earlier training block, a later validation block, and a final test block. Time order is never shuffled across these blocks.</li>
+        <li>Ridge, Trees, and TCN are fitted only on the training block. Persistence and Same-time-yesterday require no fitted parameters.</li>
+        <li>Every model predicts the validation block. For each target, its MAE is divided by Persistence MAE. These ratios are averaged across all temperature and humidity horizons. The lowest validation score wins provisionally, but a learned model must score below 0.98; otherwise Persistence is retained.</li>
+        <li>Every live forecast from every candidate is archived. When its target time passes, the prediction is paired with the actual station observation and becomes a verified forecast.</li>
+        <li>After a model has at least 1,200 verified rows in the latest seven-day window—20 complete issues × 60 horizons—temperature skill and humidity skill are calculated against paired Persistence forecasts.</li>
+        <li>The live combined score is <span class="equation">(temperature skill + humidity skill) / 2</span>. The lowest eligible score becomes the displayed model only when it is below 0.98. If no eligible model clears that threshold, Persistence is displayed.</li>
+        <li>The selection is reevaluated as new forecasts mature. Therefore the winner can change as the station encounters new weather and the leaderboard preserves that change over time.</li>
+    </ol>
+    <section id="results" hidden>
+        <h2>Model comparison</h2>
+        <table><thead><tr><th>Model</th><th>Validation error relative to persistence</th></tr></thead><tbody id="scores"></tbody></table>
+        <h2>Selected-model test performance</h2>
+        <table><thead><tr><th>Target</th><th>MAE</th><th>RMSE</th><th>Bias</th></tr></thead><tbody id="metrics"></tbody></table>
+        <p class="note" id="coverage"></p>
+    </section>
+    <section>
+        <h2>Live forecast verification</h2>
+        <div class="status" id="live-status">Loading completed-forecast scores…</div>
+        <table id="live-table" hidden><thead><tr><th>Rank</th><th>Model</th><th>Verified rows</th><th>Temperature skill</th><th>Humidity skill</th><th>Combined skill</th></tr></thead><tbody id="live-models"></tbody></table>
+        <p class="note">Values below 1.0 beat persistence. Live promotion requires at least 1,200 verified rows per model, equivalent to 20 complete five-hour forecast issues.</p>
+        <p class="note"><a href="/weather/forecast_history.csv" download>Download issued forecast ledger</a> · <a href="/weather/forecast_verification.csv" download>Download verified forecast outcomes</a></p>
+    </section>
+    <section id="glossary">
+        <h2>Glossary</h2>
+        <p class="note">Symbols used below: <span class="equation">y<sub>i</sub></span> is an observed value, <span class="equation">ŷ<sub>i</sub></span> is its prediction, <span class="equation">e<sub>i</sub> = ŷ<sub>i</sub> − y<sub>i</sub></span> is prediction error, and <span class="equation">n</span> is the number of verified predictions.</p>
+        <div class="table-scroll">
+        <table class="glossary">
+            <thead><tr><th>Term</th><th>Definition</th></tr></thead>
+            <tbody>
+            <tr><td>Absolute error</td><td>The size of an individual error without regard to direction: <span class="equation">|e<sub>i</sub>| = |ŷ<sub>i</sub> − y<sub>i</sub>|</span>.</td></tr>
+            <tr><td>Actual / observed value</td><td>The temperature or relative humidity that the station actually measured at the forecast target time. It supplies the truth used for verification.</td></tr>
+            <tr><td>Baseline</td><td>A deliberately simple reference forecast. Persistence is the primary baseline; Same-time-yesterday is the seasonal baseline. Learned models are useful only when they improve on an appropriate baseline.</td></tr>
+            <tr><td>Batch</td><td>A subset of training examples processed together before the neural-network optimizer updates the TCN weights. Batching makes training faster and stabilizes gradient estimates.</td></tr>
+            <tr><td>Bias</td><td>The signed mean error: <span class="equation">Bias = (1/n) Σ(ŷ<sub>i</sub> − y<sub>i</sub>)</span>. Positive temperature bias means forecasts are too warm on average; negative humidity bias means forecasts are too dry.</td></tr>
+            <tr><td>Bias correction candidate</td><td>The recent mean bias calculated separately for a model and horizon. A possible corrected prediction is <span class="equation">ŷ<sub>corrected</sub> = ŷ − Bias</span>. Candidates are reported for evaluation and are not silently applied.</td></tr>
+            <tr><td>Calibration</td><td>Agreement between stated uncertainty and observed frequency. An 80% interval is well calibrated when approximately 80% of actual outcomes fall inside it over many forecasts.</td></tr>
+            <tr><td>Candidate model</td><td>Any model participating in the comparison: Persistence, Same-time-yesterday, Ridge, Gradient-boosted trees, or TCN. Every candidate issues forecasts into the verification ledger.</td></tr>
+            <tr><td>Chronological split</td><td>A train/validation/test division that preserves time order. Earlier observations train the models; later observations evaluate them. This prevents a model from learning from the future.</td></tr>
+            <tr><td>Coefficient</td><td>A fitted multiplier in a linear model. Ridge predicts from a weighted sum such as <span class="equation">ŷ = β<sub>0</sub> + β<sub>1</sub>x<sub>1</sub> + … + β<sub>p</sub>x<sub>p</sub></span>.</td></tr>
+            <tr><td>Combined skill</td><td>The live leaderboard score used to compare temperature and humidity together: <span class="equation">Combined = (Temperature skill + Humidity skill) / 2</span>. Lower is better; 1.0 equals Persistence.</td></tr>
+            <tr><td>Convolution</td><td>A learned filter moved across a time sequence to recognize a local pattern wherever it occurs. The TCN uses one-dimensional convolutions because its sequence varies along time.</td></tr>
+            <tr><td>Cyclical clock feature</td><td>A sine/cosine encoding of time of day or day of year. For minute-of-day <span class="equation">m</span>, the pair is <span class="equation">sin(2πm/1440)</span> and <span class="equation">cos(2πm/1440)</span>. This makes 11:59 PM close to 12:00 AM numerically.</td></tr>
+            <tr><td>Derived feature</td><td>A quantity calculated from measurements rather than read directly from a sensor, such as dew point, VPD, pressure tendency, gas anomaly, or sensor disagreement.</td></tr>
+            <tr><td>Decision tree</td><td>A sequence of learned if/then splits. Each split sends an example down a branch according to one feature threshold; the terminal leaf supplies a prediction.</td></tr>
+            <tr><td>Dilated convolution</td><td>A convolution whose filter samples are spaced apart. Increasing dilation lets the TCN see a wider history without requiring an extremely deep or large network.</td></tr>
+            <tr><td>Direct multi-horizon forecast</td><td>A model that predicts every requested future horizon as a separate output in one pass. This station predicts every five minutes through five hours instead of recursively predicting one step and feeding that prediction back as input.</td></tr>
+            <tr><td>Displayed / deployed model</td><td>The candidate currently used for the public forecast table and forecast curve. Other candidates continue forecasting in the background so they remain comparable.</td></tr>
+            <tr><td>Ensemble</td><td>A prediction system formed from multiple component models. Gradient boosting is an ensemble because its final prediction is the sum of many decision-tree contributions.</td></tr>
+            <tr><td>Epoch</td><td>One complete pass through the TCN training examples. The loss plot shows training and validation loss after each epoch.</td></tr>
+            <tr><td>Early stopping</td><td>Ending neural-network training when validation loss stops improving for several epochs, then restoring the weights from the best validation epoch. It limits wasted training and overfitting.</td></tr>
+            <tr><td>Error / prediction error</td><td>The signed difference between prediction and observation: <span class="equation">e<sub>i</sub> = ŷ<sub>i</sub> − y<sub>i</sub></span>. Positive error means the prediction was higher than the observation.</td></tr>
+            <tr><td>Feature</td><td>An input supplied to a learned model. Examples include temperature, humidity, pressure, light, recent change, rolling variation, and clock encodings.</td></tr>
+            <tr><td>Forecast horizon</td><td>How far into the future a target lies relative to forecast issuance. This system uses 60 horizons: 5, 10, 15, …, 300 minutes.</td></tr>
+            <tr><td>Forecast interval</td><td>A lower and upper bound intended to contain the future observation with a stated frequency. The displayed interval is an empirical symmetric 80% interval derived from held-out absolute residuals.</td></tr>
+            <tr><td>Forecast issue time</td><td>The timestamp at which a forecast was created using only information available up to that moment.</td></tr>
+            <tr><td>Gas response / gas anomaly</td><td>A historical BME680-only measurement and its departure from a rolling baseline. The current BME280 has no gas sensor, so gas is no longer a forecast input and is never synthesized.</td></tr>
+            <tr><td>Gradient boosting</td><td>A training procedure that adds trees sequentially, with each new tree fitted to reduce errors remaining from the current ensemble.</td></tr>
+            <tr><td>Gradient-boosted trees</td><td>The complete nonlinear tree ensemble produced by gradient boosting. This project fits a separate boosted estimator for every direct temperature and humidity target.</td></tr>
+            <tr><td>Huber loss</td><td>A training loss that is quadratic for small residuals and linear for large residuals. For threshold <span class="equation">δ</span>: <span class="equation">L(e)=½e²</span> when <span class="equation">|e|≤δ</span>, otherwise <span class="equation">L(e)=δ(|e|−½δ)</span>. It is less sensitive to outliers than pure squared error.</td></tr>
+            <tr><td>Humidity skill</td><td>Mean humidity absolute error for a candidate divided by mean humidity absolute error for paired Persistence forecasts. Values below 1.0 beat Persistence.</td></tr>
+            <tr><td>Interval coverage</td><td>The fraction of verified observations inside their forecast intervals: <span class="equation">Coverage = hits / n</span>. The calibration plot compares observed coverage with the nominal 0.80 target.</td></tr>
+            <tr><td>Lag</td><td>A past value referenced by its age, such as temperature one hour ago. Lagged differences help models recognize whether conditions are rising, falling, or steady.</td></tr>
+            <tr><td>Leaderboard</td><td>A ranking of models by verified predictive error. The time plot uses six-hour target windows; the table uses the latest seven-day live scores.</td></tr>
+            <tr><td>Learning curve</td><td>A plot of training and validation loss against epoch. Divergence between the lines can reveal overfitting or a mismatch between training and later data.</td></tr>
+            <tr><td>Loss</td><td>The numerical objective minimized during training. Lower loss means the fitted outputs are closer to training targets under that objective; it is not automatically the same as live forecast skill.</td></tr>
+            <tr><td>MAE</td><td>Mean absolute error: <span class="equation">MAE = (1/n) Σ|ŷ<sub>i</sub> − y<sub>i</sub>|</span>. It reports the typical error magnitude in the original unit, such as °C or percentage points RH.</td></tr>
+            <tr><td>Model</td><td>A rule or fitted mathematical system that maps available measurements and history to future predictions.</td></tr>
+            <tr><td>Model promotion</td><td>Changing the displayed model when an eligible candidate has the best live combined skill and scores below 0.98. Until live evidence is sufficient, chronological validation determines the provisional winner.</td></tr>
+            <tr><td>Neural network</td><td>A layered function made from learned weights and nonlinear transformations. The TCN is this project's neural network.</td></tr>
+            <tr><td>Nonlinear interaction</td><td>An effect that cannot be represented by simply adding fixed input contributions—for example, sunlight having a different temperature effect depending on humidity and time of day.</td></tr>
+            <tr><td>Optimizer</td><td>The algorithm that updates neural-network weights from loss gradients. The TCN uses AdamW, which combines adaptive learning rates with weight decay.</td></tr>
+            <tr><td>Overfitting</td><td>Learning peculiarities of training data that do not generalize to later weather. A model may show low training loss but worse validation or live error.</td></tr>
+            <tr><td>Overlapping window</td><td>A training example whose 12-hour input shares many timestamps with adjacent examples. Overlap creates many examples but not the same amount of independent weather information.</td></tr>
+            <tr><td>Persistence</td><td>The baseline forecast <span class="equation">ŷ(t+h)=y(t)</span>: the future is predicted to equal the latest observation for every horizon <span class="equation">h</span>.</td></tr>
+            <tr><td>Pressure tendency</td><td>The change in measured barometric pressure over a fixed period, such as <span class="equation">P(t) − P(t−3h)</span>. It describes direction and rate better than pressure alone.</td></tr>
+            <tr><td>Prediction</td><td>A model's numerical estimate of a target before that target is observed. It becomes verifiable only after the target time passes.</td></tr>
+            <tr><td>PyTorch</td><td>The software framework used to define, train, save, and run the TCN neural network.</td></tr>
+            <tr><td>Regularization</td><td>A penalty discouraging an unnecessarily complex fit. Ridge minimizes prediction loss plus <span class="equation">λΣβ<sub>j</sub>²</span>, shrinking coefficients toward zero without normally setting them exactly to zero.</td></tr>
+            <tr><td>Relative humidity (RH)</td><td>The amount of water vapor present relative to the maximum possible at the same temperature, expressed as a percentage. An error of 5% RH means five percentage points, not 5% of the reading.</td></tr>
+            <tr><td>Residual</td><td>The difference left after prediction. In this project it is observation minus prediction when constructing uncertainty intervals: <span class="equation">r<sub>i</sub> = y<sub>i</sub> − ŷ<sub>i</sub></span>.</td></tr>
+            <tr><td>Ridge regression</td><td>Linear regression with an L2 regularization penalty. “Ridge” refers to the penalty, not a separate kind of input data.</td></tr>
+            <tr><td>RMSE</td><td>Root mean squared error: <span class="equation">RMSE = √[(1/n) Σ(ŷ<sub>i</sub> − y<sub>i</sub>)²]</span>. Squaring makes RMSE respond more strongly than MAE to occasional large errors.</td></tr>
+            <tr><td>Rolling statistic</td><td>A value repeatedly calculated over the most recent fixed window, such as a 24-hour median or one-hour standard deviation. The window moves forward with time.</td></tr>
+            <tr><td>Same-time-yesterday / seasonal baseline</td><td>A forecast using the observation at the target's corresponding clock time one day earlier: <span class="equation">ŷ(t+h)=y(t+h−24h)</span>.</td></tr>
+            <tr><td>Scaled loss</td><td>Loss calculated after inputs and targets have been standardized. It is useful for optimization and comparing epochs, but it is not expressed directly in °C or % RH.</td></tr>
+            <tr><td>Sensor disagreement</td><td>The difference between the DHT22 ensemble and the independent secondary environmental sensor: currently BME280, historically BME680. It can expose sensor bias, lag, self-heating, or changing measurement quality.</td></tr>
+            <tr><td>Skill / skill versus Persistence</td><td>Candidate MAE divided by MAE from paired Persistence forecasts: <span class="equation">Skill = MAE<sub>candidate</sub> / MAE<sub>persistence</sub></span>. Here, lower is better: 0.75 means 25% less error, 1.0 ties Persistence, and 1.20 means 20% more error.</td></tr>
+            <tr><td>Standardization</td><td>Transforming a variable using its training mean <span class="equation">μ</span> and standard deviation <span class="equation">σ</span>: <span class="equation">z=(x−μ)/σ</span>. This prevents large numerical units from dominating optimization.</td></tr>
+            <tr><td>Target</td><td>The future value a model is trained to predict. The learned models predict changes from current temperature and humidity, which are converted back to absolute forecasts for display.</td></tr>
+            <tr><td>TCN</td><td>Temporal convolutional network: a neural network built from convolutions along time. “Temporal” indicates ordered time-series input; it is not a separate sensor.</td></tr>
+            <tr><td>Temperature skill</td><td>Mean temperature absolute error for a candidate divided by mean temperature absolute error for paired Persistence forecasts. Values below 1.0 beat Persistence.</td></tr>
+            <tr><td>Time series</td><td>Measurements indexed in time order. Their order, spacing, trends, cycles, and lags contain information that would be lost if rows were treated as unrelated samples.</td></tr>
+            <tr><td>Test block</td><td>The final chronological data block used for an additional held-out performance report and empirical uncertainty estimates after model selection.</td></tr>
+            <tr><td>Training block</td><td>The earliest chronological data block used to fit Ridge, Trees, and TCN parameters.</td></tr>
+            <tr><td>Uncertainty</td><td>The range of plausible forecast outcomes implied by past held-out errors. It describes observed model error, not all possible future weather and not a guarantee.</td></tr>
+            <tr><td>Validation block</td><td>The chronological block after training data used to compare candidates and choose the provisional winner. It is not used to fit Ridge or Trees; the TCN monitors validation loss for early stopping.</td></tr>
+            <tr><td>Validation score</td><td>For each of the 120 direct targets, candidate validation MAE is divided by Persistence validation MAE; those ratios are then averaged. Lower is better, and 1.0 equals Persistence.</td></tr>
+            <tr><td>Verified forecast</td><td>An archived prediction whose target time has passed and has been matched to a real station observation, allowing its error and interval hit to be calculated.</td></tr>
+            <tr><td>VPD</td><td>Vapor-pressure deficit: the difference between saturation vapor pressure and actual vapor pressure. It measures the atmosphere's drying demand and is used as a derived forecast feature.</td></tr>
+            <tr><td>Weight</td><td>A learned neural-network parameter controlling how strongly one internal signal affects another. Training adjusts TCN weights to reduce Huber loss.</td></tr>
+            </tbody>
+        </table>
+        </div>
+    </section>
+</main>
+<script>
+const reportUrl = '/weather/weather_model_v4_dense_multihorizon_report.json';
+const liveMetricsUrl = '/weather/forecast_verification_metrics.json';
+const pretty = value => Number(value).toFixed(3);
+const modelColors = {persistence:'#1f77b4', seasonal:'#2ca02c', ridge:'#ff7f0e', tree:'#9467bd', tcn:'#d62728'};
+const modelLabel = name => `<span class="swatch" style="background:${modelColors[name] || '#777'}"></span>${name}`;
+fetch(reportUrl, {cache: 'no-store'}).then(response => {
+    if (!response.ok) throw new Error('The station is still collecting its first complete 12-hour history and 5-hour outcomes.');
+    return response.json();
+}).then(report => {
+    document.getElementById('status').textContent = `Selected model: ${report.selected_model} — ${report.maturity} evaluation`;
+    const scores = document.getElementById('scores');
+    Object.entries(report.validation_score_relative_to_persistence).forEach(([name, score]) => {
+        scores.insertAdjacentHTML('beforeend', `<tr><td>${modelLabel(name)}</td><td>${pretty(score)}</td></tr>`);
+    });
+    const metrics = document.getElementById('metrics');
+    Object.entries(report.test_metrics).forEach(([target, values]) => {
+        metrics.insertAdjacentHTML('beforeend', `<tr><td>${target.replaceAll('_', ' ')}</td><td>${pretty(values.mae)}</td><td>${pretty(values.rmse)}</td><td>${pretty(values.bias)}</td></tr>`);
+    });
+    const counts = report.sample_counts;
+    document.getElementById('coverage').textContent = `Chronological coverage: ${report.training_start} through ${report.test_end} (${report.dataset_span_hours.toFixed(1)} total hours). Samples — training: ${counts.train}, validation: ${counts.validation}, test: ${counts.test}. ${report.validation_note}`;
+    document.getElementById('results').hidden = false;
+}).catch(error => {
+    document.getElementById('status').textContent = error.message;
+});
 
-
-<div id="small-averages">
-</div>
-    <h2>Loss Plots</h2>
-    <div class="text-block"></div>
-    <img src="/media/bigdata/weather_station/training_loss_plot.png" alt="Weather Plot - Last 10 Minutes">
-    <div class="text-block"></div>
-    <img src="/media/bigdata/weather_station/final_losses_plot.png" alt="Weather Plot - Last Hour">
-
-
-
+fetch(liveMetricsUrl, {cache: 'no-store'}).then(response => {
+    if (!response.ok) throw new Error('No issued forecasts have matured yet.');
+    return response.json();
+}).then(metrics => {
+    if (!metrics.verified_forecasts) throw new Error('Collecting the first completed forecasts.');
+    document.getElementById('live-status').textContent = `${metrics.verified_forecasts} forecast rows verified through ${new Date(metrics.latest_target).toLocaleString()}`;
+    const models = metrics.scopes?.['7_days']?.models || {};
+    const tbody = document.getElementById('live-models');
+    const leaderboard = Object.entries(models).map(([name, values]) => {
+        const temp = values.temperature_skill_vs_persistence == null ? '—' : pretty(values.temperature_skill_vs_persistence);
+        const humidity = values.humidity_skill_vs_persistence == null ? '—' : pretty(values.humidity_skill_vs_persistence);
+        const combinedValue = values.temperature_skill_vs_persistence == null || values.humidity_skill_vs_persistence == null ? Infinity : (values.temperature_skill_vs_persistence + values.humidity_skill_vs_persistence) / 2;
+        return {name, values, temp, humidity, combinedValue};
+    }).sort((a, b) => a.combinedValue - b.combinedValue);
+    leaderboard.forEach((entry, index) => {
+        const combined = Number.isFinite(entry.combinedValue) ? pretty(entry.combinedValue) : '—';
+        tbody.insertAdjacentHTML('beforeend', `<tr><td>${index + 1}</td><td>${modelLabel(entry.name)}</td><td>${entry.values.count}</td><td>${entry.temp}</td><td>${entry.humidity}</td><td>${combined}</td></tr>`);
+    });
+    document.getElementById('live-table').hidden = false;
+}).catch(error => {
+    document.getElementById('live-status').textContent = error.message;
+});
+</script>
 </body>
 </html>
-

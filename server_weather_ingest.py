@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Robust ingestion for Tempestas/Observo weather-station data v2.
-
-This is the clean BME680 + DHT22 ingestion path. It intentionally does not
-migrate or preserve any earlier weather schema.
+"""Robust ingestion for dynamic Tempestas/Observo weather-station data.
 
 Design goals
 ------------
 * Never truncate or delete an incoming upload before it is validated.
-* Require the exact v2 schema before touching the master data.
+* Require the fixed aggregate schema and complete dynamic per-DHT triplets.
+* Grow the master schema without discarding rows from earlier hardware eras.
 * Tolerate the Pi re-uploading the same local history by de-duplicating on UTC
   timestamp.
-* Retain every DHT22 and BME680 raw environmental measurement.
+* Retain every individual DHT22 and BME280/BME680 environmental measurement.
 * Ingest Pi health telemetry (including ``Pi_Throttled_Hex``) separately.
 * Use an inter-process lock and atomic master-file replacement so readers never
   see a partially rewritten master CSV.
@@ -35,6 +33,10 @@ from weather_schema import (
     SYSTEM_NUMERIC_COLUMNS,
     WEATHER_COLUMNS,
     WEATHER_NUMERIC_COLUMNS,
+    canonical_weather_columns,
+    plausibility_range,
+    validate_weather_columns,
+    repair_combined_sensor_values,
 )
 
 
@@ -81,7 +83,12 @@ class InputValidationError(RuntimeError):
 # Filesystem safety
 # -----------------------------------------------------------------------------
 
-def atomic_write_csv(df: pd.DataFrame, destination: Path) -> None:
+def atomic_write_csv(
+    df: pd.DataFrame,
+    destination: Path,
+    *,
+    mode: int | None = None,
+) -> None:
     """Write ``df`` beside ``destination`` then atomically replace it."""
     destination.parent.mkdir(parents=True, exist_ok=True)
 
@@ -98,6 +105,8 @@ def atomic_write_csv(df: pd.DataFrame, destination: Path) -> None:
             df.to_csv(handle, index=False)
             handle.flush()
             os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temp_path, mode)
         os.replace(temp_path, destination)
     finally:
         try:
@@ -157,7 +166,7 @@ def _canonical_utc_timestamp(series: pd.Series, source_name: str) -> pd.Series:
             f"examples={examples}. Pi measurements must include Z or an explicit UTC offset."
         )
 
-    parsed = pd.to_datetime(text, errors="coerce", utc=True)
+    parsed = pd.to_datetime(text, format="mixed", errors="coerce", utc=True)
     bad = parsed.isna()
     if bad.any():
         examples = series[bad].astype(str).head(5).tolist()
@@ -194,8 +203,9 @@ def _coerce_numeric_strict(
 
 
 def _warn_plausibility(frame: pd.DataFrame, source_name: str) -> None:
-    for column, limits in PLAUSIBILITY_RANGES.items():
-        if column not in frame.columns:
+    for column in frame.columns:
+        limits = plausibility_range(column)
+        if limits is None:
             continue
         low, high = limits
         values = pd.to_numeric(frame[column], errors="coerce")
@@ -281,12 +291,26 @@ def parse_canonical_csv(
     return frame
 
 
+def parse_weather_csv(payload: bytes, source_name: str) -> pd.DataFrame:
+    """Parse the fixed aggregate schema plus zero or more DHT detail groups."""
+    try:
+        header = list(pd.read_csv(io.BytesIO(payload), nrows=0).columns)
+        expected = validate_weather_columns(header)
+    except Exception as exc:
+        raise InputValidationError(f"{source_name}: invalid dynamic weather schema: {exc}") from exc
+    return parse_canonical_csv(
+        payload, expected_columns=expected,
+        numeric_columns=[c for c in expected if c != "Timestamp"],
+        source_name=source_name,
+    )
+
+
 # -----------------------------------------------------------------------------
 # Master-data handling
 # -----------------------------------------------------------------------------
 
 def ensure_clean_master(path: Path, expected_columns: list[str]) -> None:
-    """Create a canonical master, replacing any old-schema master in place."""
+    """Create or validate a fixed-schema master (system telemetry only)."""
     if not path.exists():
         LOG.info("Creating new master file: %s", path)
         atomic_write_csv(pd.DataFrame(columns=expected_columns), path)
@@ -295,18 +319,13 @@ def ensure_clean_master(path: Path, expected_columns: list[str]) -> None:
     try:
         existing_header = list(pd.read_csv(path, nrows=0).columns)
     except Exception as exc:
-        LOG.warning("Could not read %s header (%s); starting clean", path, exc)
-        atomic_write_csv(pd.DataFrame(columns=expected_columns), path)
-        return
+        raise RuntimeError(f"Could not read {path} header: {exc}") from exc
 
     if existing_header != expected_columns:
-        LOG.warning(
-            "Replacing old/incompatible master %s. Existing schema=%s; new schema=%s",
-            path,
-            existing_header,
-            expected_columns,
+        raise RuntimeError(
+            f"Refusing to replace incompatible master {path}; "
+            f"existing={existing_header}, expected={expected_columns}"
         )
-        atomic_write_csv(pd.DataFrame(columns=expected_columns), path)
 
 
 def load_master(path: Path, expected_columns: list[str]) -> pd.DataFrame:
@@ -375,6 +394,51 @@ def merge_into_master(
     return len(new_rows)
 
 
+def merge_weather_into_master(incoming: pd.DataFrame, master_path: Path, source_name: str) -> int:
+    """Merge a dynamic weather upload without discarding older schema eras."""
+    if master_path.exists():
+        try:
+            master = pd.read_csv(master_path, on_bad_lines="error")
+            canonical_weather_columns(master.columns)
+        except Exception as exc:
+            raise RuntimeError(f"Cannot read weather master {master_path}: {exc}") from exc
+    else:
+        master = pd.DataFrame(columns=WEATHER_COLUMNS)
+
+    original_columns = list(master.columns)
+    union_columns = canonical_weather_columns(original_columns + list(incoming.columns))
+    schema_changed = original_columns != union_columns
+    master = master.reindex(columns=union_columns)
+    incoming = incoming.reindex(columns=union_columns)
+    if not incoming.empty:
+        incoming["Timestamp"] = _canonical_utc_timestamp(
+            incoming["Timestamp"], source_name
+        )
+    if not master.empty:
+        master["Timestamp"] = _canonical_utc_timestamp(master["Timestamp"], master_path.name)
+    existing_keys = set(master["Timestamp"]) if not master.empty else set()
+    new_rows = incoming[~incoming["Timestamp"].isin(existing_keys)].copy()
+    added = len(new_rows)
+    if added == 0 and not schema_changed:
+        LOG.info("%s: no new timestamps or schema changes; master unchanged", source_name)
+        return 0
+    combined = pd.concat([master, new_rows], ignore_index=True)
+    combined = combined.drop_duplicates("Timestamp", keep="last").sort_values("Timestamp")
+    # all_data.csv is an intentional public download. Set its mode on the
+    # temporary file before the atomic replacement so Apache never sees the
+    # mkstemp default of 0600.
+    atomic_write_csv(
+        combined[union_columns].reset_index(drop=True),
+        master_path,
+        mode=0o644,
+    )
+    LOG.info(
+        "%s: weather master now has %d rows; appended=%d schema_changed=%s",
+        source_name, len(combined), added, schema_changed,
+    )
+    return added
+
+
 def ingest_one(
     incoming_path: Path,
     master_path: Path,
@@ -393,17 +457,19 @@ def ingest_one(
         return 0
 
     try:
-        frame = parse_canonical_csv(
-            payload,
-            expected_columns=expected_columns,
-            numeric_columns=numeric_columns,
-            source_name=source_name,
-        )
+        frame = (parse_weather_csv(payload, source_name)
+                 if master_path == WEATHER_MASTER_FILE else parse_canonical_csv(
+                     payload, expected_columns=expected_columns,
+                     numeric_columns=numeric_columns, source_name=source_name))
     except InputValidationError as exc:
         # Critical robustness rule: the uploaded file remains untouched, so it
         # can be inspected/recovered and a later good upload can replace it.
         LOG.error("Rejecting %s without modifying it: %s", source_name, exc)
         return 0
+
+    if master_path == WEATHER_MASTER_FILE:
+        frame = repair_combined_sensor_values(frame)
+        return merge_weather_into_master(frame, master_path, source_name)
 
     return merge_into_master(
         frame,
@@ -429,8 +495,6 @@ def main() -> int:
             LOG.warning("Another server_weather_ingest process is active; exiting cleanly")
             return 0
 
-        # Version-2 clean deployment: incompatible master schemas are intentionally discarded.
-        ensure_clean_master(WEATHER_MASTER_FILE, WEATHER_COLUMNS)
         ensure_clean_master(SYSTEM_MASTER_FILE, SYSTEM_COLUMNS)
 
         weather_new = ingest_one(
