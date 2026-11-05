@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Create a combined timelapse video from plant and weather station images.
+"""Create a timelapse video from weather station images.
 
 Usage:
     python long_video.py <days_back>
 The script collects all JPG images from the last ``days_back`` days in
-both ``/media/bigdata/plant_station/images`` and
-``/media/bigdata/weather_station/images``. Images are merged chronologically
+``/media/data/weather_station/images``. Images are sorted chronologically
 and written to a temporary list for ffmpeg so memory use stays modest even for
 large ranges. The output video encoder is chosen based on available ffmpeg
 support.
@@ -17,10 +16,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import shutil
-import heapq
 
-PLANT_IMAGE_DIR = Path('/media/bigdata/plant_station/images')
-WEATHER_IMAGE_DIR = Path('/media/bigdata/weather_station/images')
+WEATHER_IMAGE_DIR = Path('/media/data/weather_station/images')
 
 FRAMERATE = 30  # frames per second for the output video
 
@@ -28,13 +25,11 @@ FRAMERATE = 30  # frames per second for the output video
 def gather_images(days_back):
     """Yield image paths from the last ``days_back`` days sorted by timestamp."""
     cutoff_ts = (datetime.now() - timedelta(days=days_back)).timestamp()
-    sources = []
-    for directory in (PLANT_IMAGE_DIR, WEATHER_IMAGE_DIR):
-        if directory.is_dir():
-            imgs = [p for p in directory.glob('*.jpg') if p.stat().st_mtime >= cutoff_ts]
-            imgs.sort(key=lambda p: p.stat().st_mtime)
-            sources.append(imgs)
-    return heapq.merge(*sources, key=lambda p: p.stat().st_mtime)
+    if not WEATHER_IMAGE_DIR.is_dir():
+        return []
+    imgs = [p for p in WEATHER_IMAGE_DIR.glob('*.jpg') if p.stat().st_mtime >= cutoff_ts]
+    imgs.sort(key=lambda p: p.stat().st_mtime)
+    return imgs
 
 
 def choose_encoder():
@@ -91,7 +86,7 @@ def main():
     images = gather_images(days_back)
     start = (datetime.now() - timedelta(days=days_back)).strftime('%Y%m%d')
     end = datetime.now().strftime('%Y%m%d')
-    output_name = f'combined_{start}_to_{end}.mp4'
+    output_name = f'weather_{start}_to_{end}.mp4'
     build_video(images, output_name)
 
 

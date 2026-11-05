@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 # Repository path - adjust as needed
-REPO_PATH = "/media/bigdata"
+REPO_PATH = os.path.dirname(os.path.abspath(__file__))
 
 # Times to commit each day (24-hour format)
 COMMIT_TIMES = ["22:00"]  # 10 AM and 10 PM

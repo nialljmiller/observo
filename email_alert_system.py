@@ -11,6 +11,8 @@ import os
 import datetime
 import smtplib
 import glob
+from zoneinfo import ZoneInfo
+from email.utils import format_datetime, make_msgid
 import numpy as np
 import pandas as pd
 from email.mime.multipart import MIMEMultipart
@@ -23,18 +25,24 @@ from weather_schema import normalize_environmental_sensor_columns
 # --- Configuration ---
 # Secrets and private recipient addresses must remain outside the Apache
 # document root. Environment variables take precedence over this file.
-EMAIL_CONFIG_PATH = "/media/bigdata/.weather_station_email.env"
+EMAIL_CONFIG_PATH = "/media/data4/JBOD_remainder/.weather_station_email.env"
 
-WEATHER_DATA_PATH         = "/media/bigdata/weather_station/all_data.csv"
-WEATHER_CURRENT_DATA_PATH = "/media/bigdata/weather_station/weather_data.csv"
-WEATHER_IMAGE_DIR         = "/media/bigdata/weather_station/images/"
-ALERT_LOG_PATH            = "/media/bigdata/weather_station/alerts.log"
-SUBSCRIBERS_PATH          = "/media/bigdata/.weather_station_private/subscribers.txt"
-LAST_SUMMARY_FILE         = "/media/bigdata/weather_station/last_daily_summary.txt"
-LAST_STALE_ALERT_FILE     = "/media/bigdata/weather_station/last_stale_alert.txt"
+WEATHER_DATA_PATH         = "/media/data/weather_station/all_data.csv"
+WEATHER_IMAGE_DIR         = "/media/data/weather_station/images/"
+ALERT_LOG_PATH            = "/media/data/weather_station/alerts.log"
+SUBSCRIBERS_PATH          = "/media/data4/JBOD_remainder/.weather_station_private/subscribers.txt"
+LAST_SUMMARY_FILE         = "/media/data/weather_station/last_daily_summary.txt"
 
-MAX_FILE_AGE_HOURS = 1.0
-STALE_ALERT_INTERVAL_HOURS = 5.0
+EMAIL_TZ = ZoneInfo("America/New_York")
+PREDICTIONS_PATH = "/media/data/weather_station/predictions.csv"
+
+
+def email_now():
+    return datetime.datetime.now(EMAIL_TZ)
+
+
+def email_timestamp(value):
+    return value.astimezone(EMAIL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z (%z)")
 
 
 def load_email_config():
@@ -128,7 +136,7 @@ def get_weather_summary():
         return f"""
 WEATHER STATION SUMMARY
 ======================
-Current Time: {recent['Timestamp'].strftime('%Y-%m-%d %H:%M:%S')}
+Latest observation: {email_timestamp(recent['Timestamp'])}
 
 Ambient Temperature:
   Current: {format_value(temp)}°C ({format_value(temp * 9/5 + 32)}°F)
@@ -152,54 +160,63 @@ Camera Light:
         return f"Error generating weather summary: {str(e)}"
 
 
-# --- Alert Functions ---
-
-def check_weather_data_age():
-    """Check if the incoming weather data file is older than MAX_FILE_AGE_HOURS."""
+def get_forecast_summary(now=None):
+    """Include the actual calculated forecast, with explicit issue and valid times."""
+    now = now or email_now()
+    heading = "CALCULATED LOCAL FORECAST\n========================="
     try:
-        if not os.path.exists(WEATHER_CURRENT_DATA_PATH):
-            return True, f"WEATHER DATA FILE NOT FOUND: {WEATHER_CURRENT_DATA_PATH} does not exist."
-        mod_time = os.path.getmtime(WEATHER_CURRENT_DATA_PATH)
-        mod_datetime = datetime.datetime.fromtimestamp(mod_time)
-        age_hours = (datetime.datetime.now() - mod_datetime).total_seconds() / 3600
-        if age_hours > MAX_FILE_AGE_HOURS:
-            return True, (
-                f"WEATHER DATA AGE ALERT: data file is {age_hours:.2f} hours old.\n\n"
-                f"Last update: {mod_datetime.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                f"Threshold: {MAX_FILE_AGE_HOURS} hour(s)."
+        forecast = pd.read_csv(PREDICTIONS_PATH)
+        for column in ("Issued_At", "Timestamp"):
+            forecast[column] = pd.to_datetime(forecast[column], errors="coerce", utc=True)
+        forecast = forecast.dropna(subset=["Issued_At", "Timestamp"])
+        if forecast.empty:
+            return heading + "\nForecast not yet available."
+        issued = forecast["Issued_At"].max()
+        forecast = forecast[forecast["Issued_At"] == issued].sort_values("Timestamp")
+        lines = [heading, f"Calculated at: {email_timestamp(issued)}",
+                 f"Model: {forecast.iloc[0]['Model']}"]
+        future = forecast[forecast["Timestamp"] > now]
+        if future.empty:
+            lines.append("This forecast has expired; awaiting the next calculation.")
+        elif now - issued > datetime.timedelta(hours=1):
+            lines.append("This calculation is more than one hour old.")
+        lines.append("Forecast time | Temperature | Relative humidity")
+        # Show 10 minutes and each hour through the calculated five-hour horizon.
+        horizons = pd.to_numeric(forecast["Horizon_Minutes"], errors="coerce")
+        rows = forecast[horizons.isin((10, 60, 120, 180, 240, 300))]
+        if not future.empty:
+            rows = rows[rows["Timestamp"] > now]
+            if rows.empty:
+                rows = future.tail(1)
+        for _, row in rows.iterrows():
+            temp = float(row["Predicted_Temperature_C"])
+            humidity = float(row["Predicted_Humidity_percent"])
+            lines.append(
+                f"{email_timestamp(row['Timestamp'])} | "
+                f"{temp:.1f}°C / {temp * 9/5 + 32:.1f}°F | {humidity:.1f}%"
             )
-        return False, ""
-    except Exception as e:
-        return True, f"ERROR checking weather data age: {str(e)}"
+        return "\n".join(lines)
+    except Exception as exc:
+        return heading + f"\nForecast unavailable: {exc}"
 
 
-def stale_alert_due(now=None):
-    """Allow an immediate outage alert, then no more than one every five hours."""
-    now = now or datetime.datetime.now(datetime.timezone.utc)
-    try:
-        with open(LAST_STALE_ALERT_FILE) as state_file:
-            last_sent = datetime.datetime.fromisoformat(state_file.read().strip())
-        if last_sent.tzinfo is None:
-            last_sent = last_sent.replace(tzinfo=datetime.timezone.utc)
-        return now - last_sent >= datetime.timedelta(hours=STALE_ALERT_INTERVAL_HOURS)
-    except (FileNotFoundError, OSError, ValueError):
-        return True
+def send_daily_summary(config, recipients):
+    """Send a summary without reading or changing scheduling state."""
+    now = email_now()
+    subject = f"Daily Weather Summary - {now.strftime('%Y-%m-%d')}"
+    body = (
+        "DAILY SUMMARY REPORT\n===================\n"
+        f"Generated at: {email_timestamp(now)}\n"
+        f"\n{get_weather_summary()}\n\n{get_forecast_summary(now)}\n"
+    )
+    weather_image = get_latest_image(WEATHER_IMAGE_DIR)
+    results = [send_email_with_images(
+        subject, body, email_to=addr, config=config, image_paths=[weather_image],
+    ) for addr in recipients]
+    return bool(results) and all(results)
 
 
-def record_stale_alert(now=None):
-    now = now or datetime.datetime.now(datetime.timezone.utc)
-    temporary = LAST_STALE_ALERT_FILE + ".tmp"
-    with open(temporary, "w") as state_file:
-        state_file.write(now.isoformat())
-    os.replace(temporary, LAST_STALE_ALERT_FILE)
-
-
-def clear_stale_alert_state():
-    """A recovered stream makes the next distinct outage alert immediately."""
-    try:
-        os.remove(LAST_STALE_ALERT_FILE)
-    except FileNotFoundError:
-        pass
+# --- Daily Summary ---
 
 
 def check_daily_summary():
@@ -231,6 +248,8 @@ def send_email_with_images(subject, body, email_to, config, image_paths=None):
     msg["Subject"] = subject
     msg["From"]    = config["smtp_user"]
     msg["To"]      = email_to
+    msg["Date"]    = format_datetime(email_now())
+    msg["Message-ID"] = make_msgid()
     msg.attach(MIMEText(body, "plain"))
 
     for img_path in (image_paths or []):
@@ -254,7 +273,7 @@ def send_email_with_images(subject, body, email_to, config, image_paths=None):
 
 
 def log_alert(alert_type, message, sent):
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    timestamp = email_timestamp(email_now())
     status = "SENT" if sent else "FAILED"
     with open(ALERT_LOG_PATH, "a") as f:
         f.write(f"{timestamp} | {alert_type} | {status} | {message.splitlines()[0]}\n")
@@ -263,7 +282,7 @@ def log_alert(alert_type, message, sent):
 # --- Main ---
 
 def main():
-    print(f"Starting alert check at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"Starting alert check at {email_timestamp(email_now())}")
 
     try:
         config = load_email_config()
@@ -274,58 +293,11 @@ def main():
     sub_emails = get_subscribers(fallback=config["alert_emails"][:1])
     print(f"Total of email subscribers: {len(sub_emails)}")
 
-    # Weather data age alert
-    triggered, message = check_weather_data_age()
-    if triggered:
-        if stale_alert_due():
-            print(f"WEATHER DATA AGE ALERT: {message}")
-            body = (
-                f"WEATHER STATION DATA ALERT\n"
-                f"=========================\n\n"
-                f"{message}\n\n"
-                f"This may indicate the weather station Raspberry Pi has stopped working.\n\n"
-                f"Generated at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
-            results = [
-                send_email_with_images(
-                    "ALERT: Weather Station Data File Age", body,
-                    email_to=addr, config=config,
-                )
-                for addr in config["alert_emails"]
-            ]
-            sent = bool(results) and all(results)
-            if sent:
-                record_stale_alert()
-            log_alert("WEATHER_DATA_AGE", message, sent)
-        else:
-            print(
-                f"Weather data remain stale; suppressing repeat alert until "
-                f"{STALE_ALERT_INTERVAL_HOURS:g} hours after the previous alert."
-            )
-    else:
-        clear_stale_alert_state()
-        print("Weather data file age normal, no alerts.")
-
     # Daily summary
     triggered, message = check_daily_summary()
     if triggered:
         print("Generating daily summary report...")
-        weather_summary = get_weather_summary()
-        weather_image = get_latest_image(WEATHER_IMAGE_DIR)
-        subject = f"Daily Weather Summary - {datetime.datetime.now().strftime('%Y-%m-%d')}"
-        body = (
-            f"DAILY SUMMARY REPORT\n"
-            f"===================\n"
-            f"Generated at: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"\n{weather_summary}\n"
-        )
-        sent = False
-        for addr in sub_emails:
-            print(addr)
-            sent = send_email_with_images(
-                subject, body, email_to=addr, config=config,
-                image_paths=[weather_image],
-            )
+        sent = send_daily_summary(config, sub_emails)
         log_alert("DAILY_SUMMARY", message, sent)
         print("Daily summary email sent.")
 

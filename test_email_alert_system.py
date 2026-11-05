@@ -34,35 +34,36 @@ class EmailConfigurationTests(unittest.TestCase):
         )
 
 
-class StaleAlertThrottleTests(unittest.TestCase):
-    def test_alert_is_immediate_then_throttled_for_five_hours(self):
-        start = datetime.datetime(2026, 9, 29, 12, tzinfo=datetime.timezone.utc)
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            email_alert_system,
-            "LAST_STALE_ALERT_FILE",
-            os.path.join(directory, "last-alert.txt"),
-        ):
-            self.assertTrue(email_alert_system.stale_alert_due(start))
-            email_alert_system.record_stale_alert(start)
-            self.assertFalse(
-                email_alert_system.stale_alert_due(start + datetime.timedelta(hours=4, minutes=59))
-            )
-            self.assertTrue(
-                email_alert_system.stale_alert_due(start + datetime.timedelta(hours=5))
-            )
+class EmailContentTests(unittest.TestCase):
+    def test_eastern_timezone_handles_summer_and_winter(self):
+        for month, expected in ((7, '08:00:00 EDT (-0400)'), (1, '07:00:00 EST (-0500)')):
+            timestamp = datetime.datetime(2026, month, 1, 12, tzinfo=datetime.timezone.utc)
+            self.assertIn(expected, email_alert_system.email_timestamp(timestamp))
 
-    def test_recovery_resets_throttle_for_the_next_outage(self):
-        start = datetime.datetime(2026, 9, 29, 12, tzinfo=datetime.timezone.utc)
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            email_alert_system,
-            "LAST_STALE_ALERT_FILE",
-            os.path.join(directory, "last-alert.txt"),
-        ):
-            email_alert_system.record_stale_alert(start)
-            email_alert_system.clear_stale_alert_state()
-            self.assertTrue(
-                email_alert_system.stale_alert_due(start + datetime.timedelta(minutes=10))
-            )
+    def test_forecast_displays_calculated_values_in_eastern_time(self):
+        data = ('Issued_At,Timestamp,Horizon_Minutes,Predicted_Temperature_C,Predicted_Humidity_percent,Model\n'
+                '2026-10-09T20:00:00Z,2026-10-09T21:00:00Z,60,20,55,ridge\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'predictions.csv')
+            with open(path, 'w') as handle:
+                handle.write(data)
+            with patch.object(email_alert_system, 'PREDICTIONS_PATH', path):
+                body = email_alert_system.get_forecast_summary(datetime.datetime(2026, 10, 9, 20, tzinfo=datetime.timezone.utc))
+                self.assertIn('17:00:00 EDT (-0400)', body)
+                self.assertIn('20.0°C / 68.0°F | 55.0%', body)
+                self.assertIn('Model: ridge', body)
+                expired = email_alert_system.get_forecast_summary(datetime.datetime(2026, 10, 9, 22, tzinfo=datetime.timezone.utc))
+                self.assertIn('expired', expired)
+
+    def test_manual_summary_does_not_change_schedule_state(self):
+        with patch.object(email_alert_system, 'get_weather_summary', return_value='observations'), patch.object(
+            email_alert_system, 'get_forecast_summary', return_value='calculated forecast'
+        ), patch.object(email_alert_system, 'get_latest_image', return_value=None), patch.object(
+            email_alert_system, 'send_email_with_images', return_value=True
+        ) as send, patch.object(email_alert_system, 'check_daily_summary') as schedule:
+            self.assertTrue(email_alert_system.send_daily_summary({}, ['test@example.com']))
+            schedule.assert_not_called()
+            self.assertIn('calculated forecast', send.call_args.args[1])
 
 
 if __name__ == "__main__":

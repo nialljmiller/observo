@@ -16,7 +16,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
         $message = "Invalid email format";
     } else {
         // Store in the specified directory
-        $subscribers_file = '/media/bigdata/.weather_station_private/subscribers.txt';
+        $subscribers_file = '/media/data4/JBOD_remainder/.weather_station_private/subscribers.txt';
         $handle = @fopen($subscribers_file, 'c+');
 
         if ($handle && flock($handle, LOCK_EX)) {

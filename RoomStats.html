@@ -46,19 +46,19 @@
 
     <h2>Weather Plots</h2>
     <div class="text-block">Plot showing last 10 minutes</div>
-    <img src="/media/bigdata/weather_station/weather_plot_10_minutes.png" alt="Weather Plot - Last 10 Minutes">
+    <img src="weather_plot_10_minutes.png" alt="Weather Plot - Last 10 Minutes">
     <div class="text-block">Plot showing last hour</div>
-    <img src="/media/bigdata/weather_station/weather_plot_1_hour.png" alt="Weather Plot - Last Hour">
+    <img src="weather_plot_1_hour.png" alt="Weather Plot - Last Hour">
     <div class="text-block">Plot showing last day</div>
-    <img src="/media/bigdata/weather_station/weather_plot_1_day.png" alt="Weather Plot - Last Day">
+    <img src="weather_plot_1_day.png" alt="Weather Plot - Last Day">
     <div class="text-block">Plot showing all data</div>
-    <img src="/media/bigdata/weather_station/weather_plot_all.png" alt="Weather Plot - All Data">
+    <img src="weather_plot_all.png" alt="Weather Plot - All Data">
 
 
 <script>
     async function loadRollingAverages() {
         try {
-            const response = await fetch('/media/bigdata/weather_station/rolling_averages.html');
+            const response = await fetch('rolling_averages.html');
             if (!response.ok) throw new Error('Network response was not ok');
             const html = await response.text();
             document.getElementById('rolling-averages').innerHTML = html;
