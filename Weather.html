@@ -42,6 +42,30 @@
             gap: 28px;
         }
 
+        /* Rainbow pointer trail, moved from the SED_Tools banner. */
+        .page-header {
+            position: relative;
+            overflow: hidden;
+            touch-action: pan-y;
+        }
+
+        .page-header > * {
+            position: relative;
+            z-index: 1;
+        }
+
+        .page-header > canvas.banner-trail {
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 0;
+            pointer-events: none;
+            image-rendering: crisp-edges;
+            image-rendering: pixelated;
+        }
+
         .header-title {
             text-align: left;
         }
@@ -790,5 +814,70 @@
     </div>
 
 </div>
+<script>
+// Banner: moving the pointer across it leaves a long, pixelated ribbon striped like a
+// spectrum, red on one edge to violet on the other, fading in steps over ~4 s.
+// Off for visitors who prefer reduced motion.
+(function bannerTrail() {
+    const header = document.querySelector('.page-header');
+    if (!header || !window.matchMedia || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx) return;
+    canvas.className = 'banner-trail';
+    canvas.setAttribute('aria-hidden', 'true');
+    header.prepend(canvas);
+    const SPECTRUM = ['#ff0000', '#ff7f00', '#ffff00', '#00ff00', '#00ffff', '#0080ff', '#8f00ff'];
+    const PIXEL = 3;     // screen px per trail pixel; the canvas is scaled up without smoothing
+    const FADE = 0.004;  // life lost per frame (~4 s at 60 fps)
+    let points = [], frame = null;
+
+    function resize() {
+        const box = header.getBoundingClientRect();
+        canvas.width = Math.ceil(box.width / PIXEL);
+        canvas.height = Math.ceil(box.height / PIXEL);
+    }
+
+    function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        points.forEach(p => { p.life -= FADE; });
+        points = points.filter(p => p.life > 0);
+        const half = SPECTRUM.length / 2, painted = new Set();
+        // Newest segments first, so they own the pixels they cover.
+        for (let i = points.length - 1; i > 0; i--) {
+            const a = points[i - 1], b = points[i];
+            if (b.start) continue;
+            const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+            const nx = -dy / len, ny = dx / len;
+            ctx.globalAlpha = Math.ceil(Math.min(a.life, b.life) * 4) / 4;  // fade in four steps
+            for (let t = 0; t <= 1; t += 0.5 / len) {
+                for (let s = -half; s < half; s += 0.5) {
+                    const px = Math.round(a.x + dx * t + nx * s), py = Math.round(a.y + dy * t + ny * s);
+                    const key = py * canvas.width + px;
+                    if (painted.has(key)) continue;
+                    painted.add(key);
+                    ctx.fillStyle = SPECTRUM[Math.min(SPECTRUM.length - 1, Math.floor(s + half))];
+                    ctx.fillRect(px, py, 1, 1);
+                }
+            }
+        }
+        ctx.globalAlpha = 1;
+        frame = points.length ? requestAnimationFrame(draw) : null;
+    }
+
+    let lifted = true;
+    header.addEventListener('pointermove', event => {
+        const box = header.getBoundingClientRect();
+        if (canvas.width !== Math.ceil(box.width / PIXEL)) resize();
+        points.push({x: (event.clientX - box.left) / PIXEL, y: (event.clientY - box.top) / PIXEL, life: 1, start: lifted});
+        lifted = false;
+        if (!frame) frame = requestAnimationFrame(draw);
+    });
+    header.addEventListener('pointerleave', () => { lifted = true; });
+    window.addEventListener('resize', resize);
+    resize();
+})();
+
+</script>
 </body>
 </html>

@@ -72,6 +72,17 @@
         <li>The live combined score is <span class="equation">(temperature skill + humidity skill) / 2</span>. The lowest eligible score becomes the displayed model only when it is below 0.98. If no eligible model clears that threshold, Persistence is displayed.</li>
         <li>The selection is reevaluated as new forecasts mature. Therefore the winner can change as the station encounters new weather and the leaderboard preserves that change over time.</li>
     </ol>
+    <h2>Training on the GPU</h2>
+    <div class="status" id="hardware-status">Loading training hardware…</div>
+    <p class="note">The TCN trains on the home server's NVIDIA GeForce GTX 970 graphics card (GPU) through PyTorch's CUDA support. An epoch takes about 2 seconds on the GPU instead of about 11 on the processor (CPU), so training the TCN takes under a minute instead of about five. It is the same network with the same settings; only the hardware doing the arithmetic changes. Ridge and the gradient-boosted trees still train on the CPU because scikit-learn has no GPU support. Forecast verification and the plots are table arithmetic rather than training, so they stay on the CPU too.</p>
+    <p class="note">The GPU's temperature is watched for the whole run so training cannot overheat the card:</p>
+    <ol class="selection-guide">
+        <li>Before training starts, and every half second while it runs, the server reads the GPU temperature. The card can warm by about 10&nbsp;°C in two seconds when training starts, so it is checked often.</li>
+        <li>At 80&nbsp;°C or hotter, training pauses between batches. The card's driver aims to hold it at 79&nbsp;°C under load, slows the card down at 91&nbsp;°C and shuts it off at 96&nbsp;°C, so 80&nbsp;°C means the fan is no longer keeping up.</li>
+        <li>While paused, nothing is sent to the GPU and the temperature is read every 10 seconds. Once the card has cooled to 70&nbsp;°C, training carries on exactly where it stopped and the half-second checks continue. The 10&nbsp;°C gap stops training flicking between paused and running.</li>
+        <li>If the card is still too hot after 5 minutes of pausing in one run, or its temperature cannot be read, the TCN is trained again from the start on the CPU. The pause is capped because the server stops any processing run that lasts more than 30 minutes.</li>
+        <li>If PyTorch cannot use the GPU, or its temperature cannot be read before training begins, the whole forecast runs on the CPU as it did before.</li>
+    </ol>
     <section id="results" hidden>
         <h2>Model comparison</h2>
         <table><thead><tr><th>Model</th><th>Validation error relative to persistence</th></tr></thead><tbody id="scores"></tbody></table>
@@ -105,6 +116,8 @@
             <tr><td>Coefficient</td><td>A fitted multiplier in a linear model. Ridge predicts from a weighted sum such as <span class="equation">ŷ = β<sub>0</sub> + β<sub>1</sub>x<sub>1</sub> + … + β<sub>p</sub>x<sub>p</sub></span>.</td></tr>
             <tr><td>Combined skill</td><td>The live leaderboard score used to compare temperature and humidity together: <span class="equation">Combined = (Temperature skill + Humidity skill) / 2</span>. Lower is better; 1.0 equals Persistence.</td></tr>
             <tr><td>Convolution</td><td>A learned filter moved across a time sequence to recognize a local pattern wherever it occurs. The TCN uses one-dimensional convolutions because its sequence varies along time.</td></tr>
+            <tr><td>CPU</td><td>Central processing unit: the server's general-purpose processor. It runs the data preparation, Ridge, the gradient-boosted trees, verification and plotting, and the TCN whenever the GPU is unavailable or too hot.</td></tr>
+            <tr><td>CUDA</td><td>NVIDIA's programming interface for running calculations on its graphics cards. PyTorch uses it to train the TCN on the GPU.</td></tr>
             <tr><td>Cyclical clock feature</td><td>A sine/cosine encoding of time of day or day of year. For minute-of-day <span class="equation">m</span>, the pair is <span class="equation">sin(2πm/1440)</span> and <span class="equation">cos(2πm/1440)</span>. This makes 11:59 PM close to 12:00 AM numerically.</td></tr>
             <tr><td>Derived feature</td><td>A quantity calculated from measurements rather than read directly from a sensor, such as dew point, VPD, pressure tendency, gas anomaly, or sensor disagreement.</td></tr>
             <tr><td>Decision tree</td><td>A sequence of learned if/then splits. Each split sends an example down a branch according to one feature threshold; the terminal leaf supplies a prediction.</td></tr>
@@ -120,10 +133,12 @@
             <tr><td>Forecast interval</td><td>A lower and upper bound intended to contain the future observation with a stated frequency. The displayed interval is an empirical symmetric 80% interval derived from held-out absolute residuals.</td></tr>
             <tr><td>Forecast issue time</td><td>The timestamp at which a forecast was created using only information available up to that moment.</td></tr>
             <tr><td>Gas response / gas anomaly</td><td>A historical BME680-only measurement and its departure from a rolling baseline. The current BME280 has no gas sensor, so gas is no longer a forecast input and is never synthesized.</td></tr>
+            <tr><td>GPU</td><td>Graphics processing unit: a graphics card built to do many simple calculations at once. Neural-network training is mostly that kind of arithmetic, so the TCN trains several times faster on the server's GTX 970 than on the CPU.</td></tr>
             <tr><td>Gradient boosting</td><td>A training procedure that adds trees sequentially, with each new tree fitted to reduce errors remaining from the current ensemble.</td></tr>
             <tr><td>Gradient-boosted trees</td><td>The complete nonlinear tree ensemble produced by gradient boosting. This project fits a separate boosted estimator for every direct temperature and humidity target.</td></tr>
             <tr><td>Huber loss</td><td>A training loss that is quadratic for small residuals and linear for large residuals. For threshold <span class="equation">δ</span>: <span class="equation">L(e)=½e²</span> when <span class="equation">|e|≤δ</span>, otherwise <span class="equation">L(e)=δ(|e|−½δ)</span>. It is less sensitive to outliers than pure squared error.</td></tr>
             <tr><td>Humidity skill</td><td>Mean humidity absolute error for a candidate divided by mean humidity absolute error for paired Persistence forecasts. Values below 1.0 beat Persistence.</td></tr>
+            <tr><td>Hysteresis</td><td>Using a different threshold to stop than to start again. Training pauses at 80&nbsp;°C but resumes only at 70&nbsp;°C, so a card hovering near one value does not pause and resume over and over.</td></tr>
             <tr><td>Interval coverage</td><td>The fraction of verified observations inside their forecast intervals: <span class="equation">Coverage = hits / n</span>. The calibration plot compares observed coverage with the nominal 0.80 target.</td></tr>
             <tr><td>Lag</td><td>A past value referenced by its age, such as temperature one hour ago. Lagged differences help models recognize whether conditions are rising, falling, or steady.</td></tr>
             <tr><td>Leaderboard</td><td>A ranking of models by verified predictive error. The time plot uses six-hour target windows; the table uses the latest seven-day live scores.</td></tr>
@@ -140,7 +155,7 @@
             <tr><td>Persistence</td><td>The baseline forecast <span class="equation">ŷ(t+h)=y(t)</span>: the future is predicted to equal the latest observation for every horizon <span class="equation">h</span>.</td></tr>
             <tr><td>Pressure tendency</td><td>The change in measured barometric pressure over a fixed period, such as <span class="equation">P(t) − P(t−3h)</span>. It describes direction and rate better than pressure alone.</td></tr>
             <tr><td>Prediction</td><td>A model's numerical estimate of a target before that target is observed. It becomes verifiable only after the target time passes.</td></tr>
-            <tr><td>PyTorch</td><td>The software framework used to define, train, save, and run the TCN neural network.</td></tr>
+            <tr><td>PyTorch</td><td>The software framework used to define, train, save, and run the TCN neural network, on the GPU when it is available.</td></tr>
             <tr><td>Regularization</td><td>A penalty discouraging an unnecessarily complex fit. Ridge minimizes prediction loss plus <span class="equation">λΣβ<sub>j</sub>²</span>, shrinking coefficients toward zero without normally setting them exactly to zero.</td></tr>
             <tr><td>Relative humidity (RH)</td><td>The amount of water vapor present relative to the maximum possible at the same temperature, expressed as a percentage. An error of 5% RH means five percentage points, not 5% of the reading.</td></tr>
             <tr><td>Residual</td><td>The difference left after prediction. In this project it is observation minus prediction when constructing uncertainty intervals: <span class="equation">r<sub>i</sub> = y<sub>i</sub> − ŷ<sub>i</sub></span>.</td></tr>
@@ -155,6 +170,7 @@
             <tr><td>Target</td><td>The future value a model is trained to predict. The learned models predict changes from current temperature and humidity, which are converted back to absolute forecasts for display.</td></tr>
             <tr><td>TCN</td><td>Temporal convolutional network: a neural network built from convolutions along time. “Temporal” indicates ordered time-series input; it is not a separate sensor.</td></tr>
             <tr><td>Temperature skill</td><td>Mean temperature absolute error for a candidate divided by mean temperature absolute error for paired Persistence forecasts. Values below 1.0 beat Persistence.</td></tr>
+            <tr><td>Thermal pause</td><td>A stop in TCN training while the GPU is at or above 80&nbsp;°C. No work is sent to the card until it cools to 70&nbsp;°C; training then carries on from the same point.</td></tr>
             <tr><td>Time series</td><td>Measurements indexed in time order. Their order, spacing, trends, cycles, and lags contain information that would be lost if rows were treated as unrelated samples.</td></tr>
             <tr><td>Test block</td><td>The final chronological data block used for an additional held-out performance report and empirical uncertainty estimates after model selection.</td></tr>
             <tr><td>Training block</td><td>The earliest chronological data block used to fit Ridge, Trees, and TCN parameters.</td></tr>
@@ -175,11 +191,23 @@ const liveMetricsUrl = '/weather/forecast_verification_metrics.json';
 const pretty = value => Number(value).toFixed(3);
 const modelColors = {persistence:'#1f77b4', seasonal:'#2ca02c', ridge:'#ff7f0e', tree:'#9467bd', tcn:'#d62728'};
 const modelLabel = name => `<span class="swatch" style="background:${modelColors[name] || '#777'}"></span>${name}`;
+const describeHardware = hardware => {
+    if (!hardware) return 'The next six-hourly training run will report the hardware it used.';
+    let text = `Latest TCN training ran on the ${hardware.device}`;
+    if (hardware.peak_gpu_temp_c != null) {
+        const pauses = hardware.thermal_pauses || 0;
+        text += `. GPU peak ${hardware.peak_gpu_temp_c} °C, ${pauses} thermal pause${pauses === 1 ? '' : 's'}`;
+        if (pauses) text += ` (${Math.round(hardware.paused_seconds || 0)} s paused)`;
+    }
+    if (hardware.gpu_fallback_reason) text += `. Switched to the CPU because: ${hardware.gpu_fallback_reason}`;
+    return text + '.';
+};
 fetch(reportUrl, {cache: 'no-store'}).then(response => {
     if (!response.ok) throw new Error('The station is still collecting its first complete 12-hour history and 5-hour outcomes.');
     return response.json();
 }).then(report => {
     document.getElementById('status').textContent = `Selected model: ${report.selected_model} — ${report.maturity} evaluation`;
+    document.getElementById('hardware-status').textContent = describeHardware(report.training_hardware);
     const scores = document.getElementById('scores');
     Object.entries(report.validation_score_relative_to_persistence).forEach(([name, score]) => {
         scores.insertAdjacentHTML('beforeend', `<tr><td>${modelLabel(name)}</td><td>${pretty(score)}</td></tr>`);
@@ -193,6 +221,7 @@ fetch(reportUrl, {cache: 'no-store'}).then(response => {
     document.getElementById('results').hidden = false;
 }).catch(error => {
     document.getElementById('status').textContent = error.message;
+    document.getElementById('hardware-status').textContent = 'Training hardware is reported after the first training run.';
 });
 
 fetch(liveMetricsUrl, {cache: 'no-store'}).then(response => {

@@ -44,7 +44,7 @@ from weather_schema import (
 # Configuration
 # -----------------------------------------------------------------------------
 
-BASE_DIR = Path("/media/bigdata/weather_station")
+BASE_DIR = Path("/media/data/weather_station")
 
 WEATHER_INCOMING_FILE = BASE_DIR / "weather_data.csv"
 SYSTEM_INCOMING_FILE = BASE_DIR / "system_usage.csv"

@@ -6,6 +6,10 @@ minutes through +5 hours. Persistence, same-time-yesterday, Ridge, boosted trees
 and a compact temporal convolutional network (TCN) are evaluated on strictly
 later data.  Only a model that beats persistence is promoted; otherwise the
 honest persistence forecast remains in service.
+
+The TCN trains on the GPU when PyTorch can use it and its temperature can be
+read.  Training pauses while the card is too hot and carries on once it cools;
+if it stays hot, the TCN is trained again on the CPU.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import logging
 import math
 import os
 import pickle
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -52,8 +57,78 @@ RAW_FEATURES = [
 ]
 
 
+GPU_PAUSE_TEMP_C = 80        # the GTX 970 aims to hold 79 C under load; it throttles at 91 C
+GPU_RESUME_TEMP_C = 70       # the gap stops training flicking between paused and running
+GPU_CHECK_SECONDS = 0.5      # while training; the card can warm ~10 C in 2 s under load
+GPU_COOL_POLL_SECONDS = 10   # how often it is read while paused
+GPU_MAX_PAUSE_SECONDS = 300  # then retrain on the CPU; the watchdog stops processing at 30 min
+
+
 class InsufficientForecastData(ValueError):
     pass
+
+
+class GpuUnsafe(RuntimeError):
+    """The GPU stayed too hot, or its temperature could not be read."""
+
+
+def read_gpu_temperature(device=None) -> int:
+    return int(torch.cuda.temperature(device))
+
+
+def pick_device():
+    """Use the GPU when PyTorch can drive it and its temperature can be read."""
+    if not torch.cuda.is_available():
+        return torch.device("cpu")
+    device = torch.device("cuda")
+    try:
+        read_gpu_temperature(device)
+    except Exception as exc:
+        logging.warning("GPU temperature unreadable (%s); forecasting on the CPU", exc)
+        return torch.device("cpu")
+    return device
+
+
+class GpuThermalGuard:
+    """Pause training while the GPU is too hot, and let it carry on once cool."""
+
+    def __init__(self, read_temp, pause_at=GPU_PAUSE_TEMP_C, resume_at=GPU_RESUME_TEMP_C,
+                 max_pause=GPU_MAX_PAUSE_SECONDS, sleep=time.sleep, clock=time.monotonic):
+        self.read_temp, self.sleep, self.clock = read_temp, sleep, clock
+        self.pause_at, self.resume_at, self.max_pause = pause_at, resume_at, max_pause
+        self.next_check = -math.inf
+        self.peak_c, self.pauses, self.paused_seconds = None, 0, 0.0
+
+    def _read(self):
+        try:
+            temp = int(self.read_temp())
+        except Exception as exc:
+            raise GpuUnsafe(f"GPU temperature unreadable: {exc}") from exc
+        self.peak_c = temp if self.peak_c is None else max(self.peak_c, temp)
+        return temp
+
+    def check(self):
+        """Call between batches. Returns at once unless a reading is due and too hot."""
+        if self.clock() < self.next_check:
+            return
+        temp = self._read()
+        if temp >= self.pause_at:
+            self.pauses += 1
+            logging.warning("GPU at %d C; pausing forecast training until it cools to %d C", temp, self.resume_at)
+            started = self.clock()
+            while temp > self.resume_at:
+                if self.paused_seconds + self.clock() - started >= self.max_pause:
+                    self.paused_seconds += self.clock() - started
+                    raise GpuUnsafe(f"GPU still {temp} C after {self.paused_seconds:.0f} s of pausing")
+                self.sleep(GPU_COOL_POLL_SECONDS)
+                temp = self._read()
+            self.paused_seconds += self.clock() - started
+            logging.info("GPU cooled to %d C; resuming forecast training", temp)
+        self.next_check = self.clock() + GPU_CHECK_SECONDS
+
+    def stats(self):
+        return {"peak_gpu_temp_c": self.peak_c, "thermal_pauses": self.pauses,
+                "paused_seconds": round(self.paused_seconds, 1)}
 
 
 @dataclass
@@ -238,7 +313,9 @@ class WeatherForecaster:
         self.tab_scaler = StandardScaler()
         self.y_scaler = StandardScaler()
 
-    def _fit_tcn(self, train, val, epochs=40):
+    def _fit_tcn(self, train, val, epochs=40, guard=None):
+        # Read the GPU temperature before anything is sent to the card.
+        if guard is not None: guard.check()
         x_train = self.dataset.sequences[train]
         n, steps, features = x_train.shape
         self.x_scaler.fit(x_train.reshape(-1, features))
@@ -255,6 +332,7 @@ class WeatherForecaster:
             model.train()
             train_total, train_batches = 0.0, 0
             for bx, by in loader:
+                if guard is not None: guard.check()
                 optimizer.zero_grad(); loss = loss_fn(model(bx.to(self.device)), by.to(self.device))
                 loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 5.0); optimizer.step()
                 train_total += loss.item(); train_batches += 1
@@ -308,7 +386,18 @@ class WeatherForecaster:
         self.models["tree"] = MultiOutputRegressor(
             HistGradientBoostingRegressor(max_iter=180, learning_rate=0.05, max_leaf_nodes=15, l2_regularization=1.0)
         ).fit(x_train, y_train)
-        self._fit_tcn(train, val, epochs=epochs)
+        guard = GpuThermalGuard(lambda: read_gpu_temperature(self.device)) if self.device.type == "cuda" else None
+        try:
+            self._fit_tcn(train, val, epochs=epochs, guard=guard)
+            hardware = {"device": f"GPU ({torch.cuda.get_device_name(self.device)})" if guard else "CPU"}
+        except GpuUnsafe as exc:
+            # Start again on the CPU: the optimizer's state lives on the GPU.
+            logging.warning("%s; training the TCN on the CPU instead", exc)
+            hardware = {"device": "CPU", "gpu_fallback_reason": str(exc)}
+            self.device, self.loss_history = torch.device("cpu"), []
+            self._fit_tcn(train, val, epochs=epochs)
+        if guard is not None:
+            hardware.update(guard.stats(), pause_at_c=guard.pause_at, resume_at_c=guard.resume_at)
 
         persistence = self._predict_model("persistence", val)
         base_mae = np.mean(np.abs(persistence - self.dataset.targets[val]), axis=0)
@@ -347,6 +436,7 @@ class WeatherForecaster:
                 "Treat them as experimental until several weeks of weather are represented."
             ),
             "tcn_loss_history": self.loss_history,
+            "training_hardware": hardware,
         }
         return self.report
 
@@ -391,7 +481,8 @@ class WeatherForecaster:
     def save_model(self, path):
         payload = {k: v for k, v in self.__dict__.items() if k not in {"frame", "dataset", "device"}}
         if "tcn" in self.models:
-            payload["tcn_state"] = self.models["tcn"].state_dict(); payload["models"] = {k:v for k,v in self.models.items() if k != "tcn"}
+            # Save CPU copies so the model still loads if the GPU is unavailable.
+            payload["tcn_state"] = {k: v.cpu() for k, v in self.models["tcn"].state_dict().items()}; payload["models"] = {k:v for k,v in self.models.items() if k != "tcn"}
         payload.update({"schema_version": SCHEMA_VERSION, "input_features": len(self.feature_names)})
         with open(path, "wb") as f: pickle.dump(payload, f)
         report_path = os.path.splitext(path)[0] + "_report.json"

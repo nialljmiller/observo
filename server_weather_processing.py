@@ -39,7 +39,7 @@ from plot_theme import (
 
 apply_weather_plot_theme()
 
-from weather_forcast import InsufficientForecastData, WeatherForecaster
+from weather_forcast import InsufficientForecastData, WeatherForecaster, pick_device
 from forecast_verification import (
     archive_candidate_forecasts,
     generate_verification_products,
@@ -68,7 +68,7 @@ else:
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
-BASE_DIR = "/media/bigdata/weather_station"
+BASE_DIR = "/media/data/weather_station"
 MASTER_FILE = os.path.join(BASE_DIR, "all_data.csv")
 MASTER_FILE_JSON = os.path.join(BASE_DIR, "all_data.json")
 PREDICT_FILE = os.path.join(BASE_DIR, "predictions.csv")
@@ -1549,7 +1549,7 @@ def prepare_forecast(master_file: str) -> pd.DataFrame:
     ]
     empty = pd.DataFrame(columns=columns)
     try:
-        forecaster = WeatherForecaster(master_file=master_file)
+        forecaster = WeatherForecaster(master_file=master_file, device=pick_device())
     except InsufficientForecastData as exc:
         logging.info("Forecast unavailable: %s", exc)
         return empty
@@ -1577,9 +1577,10 @@ def prepare_forecast(master_file: str) -> pd.DataFrame:
             report = forecaster.train_and_select(epochs=40)
             forecaster.save_model(MODEL_FILE)
             logging.info(
-                "Forecast model selected: %s; relative validation score %.3f",
+                "Forecast model selected: %s; relative validation score %.3f; TCN trained on %s",
                 report["selected_model"],
                 report["validation_score_relative_to_persistence"][report["selected_model"]],
+                report["training_hardware"]["device"],
             )
         except Exception as exc:
             logging.warning("Forecast training failed: %s", exc)

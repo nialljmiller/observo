@@ -398,9 +398,9 @@ light_sensor = adafruit_bh1750.BH1750(i2c)
 
 # File paths
 system_csv_file = "/home/njm/system_usage.csv"
-system_server_csv_path = "/media/bigdata/weather_station/system_usage.csv"  # File path on server
+system_server_csv_path = "/media/data/weather_station/system_usage.csv"  # File path on server
 local_csv = "/home/njm/weather_data.csv"  # File on Raspberry Pi
-server_csv_path = "/media/bigdata/weather_station/weather_data.csv"  # File path on server
+server_csv_path = "/media/data/weather_station/weather_data.csv"  # File path on server
 server_address = "nill@nillmill.ddns.net"  # Server address
 
 picam2 = Picamera2()
@@ -412,11 +412,11 @@ IMAGE_DIR = os.path.join(BASE_DIR, "images/")
 CSV_FILES = {
     "local": os.path.join(BASE_DIR, "weather_data.csv"),
     "system": os.path.join(BASE_DIR, "system_usage.csv"),
-    "server_local": "/media/bigdata/weather_station/weather_data.csv",
-    "server_system": "/media/bigdata/weather_station/system_usage.csv",
+    "server_local": "/media/data/weather_station/weather_data.csv",
+    "server_system": "/media/data/weather_station/system_usage.csv",
 }
 SERVER_ADDRESS = "nill@nillmill.ddns.net"
-SERVER_IMAGE_DIR = "/media/bigdata/weather_station/images/"
+SERVER_IMAGE_DIR = "/media/data/weather_station/images/"
 
 GOIO_PIN = 17
 
