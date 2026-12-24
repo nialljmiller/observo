@@ -14,11 +14,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from daylight import evening_light
 from plot_theme import COLORS, add_figure_header, apply_weather_plot_theme
 from storm_alerts import TRACKED_CATEGORIES, refresh_official_alerts
 from storm_model import update_daily_model
 
 apply_weather_plot_theme()
+
+# The normal dusk dominates the light component in the last two hours before
+# sunset; it is not scored from then on. The measured ratio is still recorded.
+EVENING_LIGHT_HOURS = 2.0
 
 HISTORY_COLUMNS = [
     "Timestamp", "Score", "Level", "Pressure_Change_1h_hPa",
@@ -88,7 +93,8 @@ def calculate_storm_outlook(data: pd.DataFrame) -> dict:
     p3_drop = max(0.0, -pressure_3h) if np.isfinite(pressure_3h) else 0.0
     rh_rise = max(0.0, humidity_1h) if np.isfinite(humidity_1h) else 0.0
     temp_shift = abs(temperature_1h) if np.isfinite(temperature_1h) else 0.0
-    lux_drop = 1.0 - daylight_ratio if np.isfinite(daylight_ratio) else 0.0
+    light_scored = np.isfinite(daylight_ratio) and not evening_light(latest, EVENING_LIGHT_HOURS)
+    lux_drop = 1.0 - daylight_ratio if light_scored else 0.0
 
     pressure_component = min(35.0, 35.0 * p1_drop / 2.0) + min(15.0, 15.0 * p3_drop / 4.0)
     humidity_component = min(20.0, 20.0 * rh_rise / 15.0)
@@ -105,9 +111,13 @@ def calculate_storm_outlook(data: pd.DataFrame) -> dict:
         evidence.append(f"Humidity changed {humidity_1h:+.0f} percentage points in 1 hour")
     if np.isfinite(temperature_1h):
         evidence.append(f"Temperature changed {temperature_1h:+.1f} °C in 1 hour")
-    if np.isfinite(daylight_ratio) and daylight_ratio < 0.7:
+    if light_scored and daylight_ratio < 0.7:
         evidence.append(f"Daylight camera lux fell {100 * (1 - daylight_ratio):.0f}% in 30 minutes")
+    if not (np.isfinite(pressure_1h) or np.isfinite(pressure_3h)) and evidence:
+        evidence.insert(0, "Pressure not available, so the score omits its main component")
     if not evidence:
+        # Nothing could be compared: a score of 0 is not evidence of quiet weather.
+        level, headline = "unknown", "Local storm signal not available"
         evidence.append("Insufficient recent change data; available channels remain monitored")
 
     return {
@@ -156,6 +166,17 @@ def _history_row(outlook: dict) -> dict:
     }
 
 
+def _sync(path) -> None:
+    """Force a finished file to disk before it replaces the good copy. Without
+    this a power cut or disk fault can leave an empty file under the final name,
+    and an empty history stops these products until someone repairs it."""
+    descriptor = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _write_history(history: pd.DataFrame, path: Path) -> pd.DataFrame:
     combined = history.reindex(columns=HISTORY_COLUMNS).copy()
     combined["Timestamp"] = pd.to_datetime(
@@ -169,6 +190,7 @@ def _write_history(history: pd.DataFrame, path: Path) -> pd.DataFrame:
         ]
     temporary = path.with_suffix(path.suffix + ".tmp")
     combined.to_csv(temporary, index=False)
+    _sync(temporary)
     os.replace(temporary, path)
     return combined
 

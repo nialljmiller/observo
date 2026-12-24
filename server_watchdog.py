@@ -4,6 +4,7 @@ import gc
 import psutil
 import os
 import datetime
+import re
 import threading
 import logging
 import signal
@@ -62,17 +63,27 @@ def _file_signature(path):
         return None
 
 
+CAMERA_IMAGE_NAME = re.compile(r"\d{8}_\d{6}\.jpg")
+
+
 def _latest_camera_signature():
-    generated_names = {"latest.jpg", "latest_thumbnail.jpg"}
-    images = [
-        p for p in (BASE_DIR / "images").glob("*.jpg")
-        if p.name not in generated_names
-    ]
-    if not images:
+    """Newest camera image (by the UTC capture time in its name) and image count.
+
+    Only the newest file is stat()ed: a stat() of every image (159,000 on
+    2026-12-24) cost about 7 CPU-seconds per poll on the NTFS disk.  The count
+    makes a late-arriving older image count as a change too.  Names dated more
+    than a day ahead (wrong Pi clock) are not taken as the newest.
+    """
+    images = BASE_DIR / "images"
+    try:
+        names = [name for name in os.listdir(images) if CAMERA_IMAGE_NAME.fullmatch(name)]
+    except FileNotFoundError:
         return None
-    latest = max(images, key=lambda path: path.stat().st_mtime_ns)
-    stat = latest.stat()
-    return latest.name, stat.st_mtime_ns, stat.st_size
+    limit = time.strftime("%Y%m%d_%H%M%S.jpg", time.gmtime(time.time() + 86400))
+    latest = max((name for name in names if name <= limit), default=None)
+    if latest is None:
+        return None
+    return latest, _file_signature(images / latest), len(names)
 
 
 def processing_input_signature():
@@ -162,7 +173,8 @@ def run_email_alerts():
     while True:
         try:
             # Run the email alert system script
-            subprocess.run([sys.executable, "email_alert_system.py"], check=True)
+            # (with a time limit: a stalled SMTP connection has none of its own).
+            run_script_with_timeout([sys.executable, "email_alert_system.py"], 1800)
             logging.info("Email alert check completed. Next check in 1 hour.")
             
             # Wait for 1 hour before running again (3600 seconds)
@@ -189,11 +201,18 @@ def run_ingest():
     ingest_timeout = 300  # 5 minutes
     handled_signature = None
     while True:
-        signature = ingest_input_signature()
+        # An uncaught disk error here would end this thread for good while the
+        # service still shows as active.
+        try:
+            signature = ingest_input_signature()
+            settled = ingest_inputs_settled(INGEST_MIN_SETTLED_SECONDS)
+        except OSError as e:
+            logging.error(f"Could not check the uploaded files: {e}. Retrying in {INGEST_POLL_SECONDS} seconds...")
+            time.sleep(INGEST_POLL_SECONDS)
+            continue
         if signature == handled_signature:
             time.sleep(INGEST_POLL_SECONDS)
             continue
-        settled = ingest_inputs_settled(INGEST_MIN_SETTLED_SECONDS)
         try:
             run_script_with_timeout([sys.executable, "server_weather_ingest.py"], ingest_timeout)
             retry_time = INGEST_POLL_SECONDS
@@ -226,7 +245,12 @@ def run_processing():
     observed_since = None
     pending_since = None
     while True:
-        current_signature = processing_input_signature()
+        try:
+            current_signature = processing_input_signature()
+        except OSError as e:
+            logging.error(f"Could not check the processing inputs: {e}. Retrying in {PROCESSING_POLL_SECONDS} seconds...")
+            time.sleep(PROCESSING_POLL_SECONDS)
+            continue
         now = time.monotonic()
         if current_signature == last_processed_signature:
             pending_since = None

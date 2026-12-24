@@ -51,26 +51,32 @@
                 const response = await fetch('/weather/storm_warning.json', { cache: 'no-store' });
                 if (!response.ok) throw new Error('Outlook unavailable');
                 const value = await response.json();
-                panel.dataset.level = value.level || 'unknown';
-                document.getElementById('headline').textContent = value.headline || 'Local storm outlook';
-                document.getElementById('horizon').textContent = value.horizon || '';
+                // Without new uploads this file is not rewritten, so check its age.
+                const isCurrent = time => Date.now() - new Date(time).getTime() <= 3600000;
+                const stale = !isCurrent(value.timestamp);
+                panel.dataset.level = stale ? 'unknown' : value.level || 'unknown';
+                document.getElementById('headline').textContent = stale
+                    ? 'Out of date — this outlook does not describe current conditions' : value.headline || 'Local storm outlook';
+                document.getElementById('horizon').textContent = stale ? '' : value.horizon || '';
                 document.getElementById('score').textContent = `${Number(value.score).toFixed(0)} / 100`;
                 document.getElementById('evidence').textContent = (value.evidence || []).join(' · ');
-                document.getElementById('updated').textContent = `Updated ${new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value.timestamp))}`;
+                document.getElementById('updated').textContent = `Updated ${new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'long' }).format(new Date(value.timestamp))}`;
                 for (const [name, score] of Object.entries(value.components || {})) {
                     const element = document.getElementById(`component-${name}`);
                     if (element) element.textContent = Number(score).toFixed(1);
                 }
                 const official = value.official_alerts || {};
                 const officialPanel = document.getElementById('official-status');
-                officialPanel.dataset.status = official.status || 'unavailable';
-                const alerts = Array.isArray(official.active) ? official.active : [];
+                const officialStale = !isCurrent(official.refreshed_at);
+                officialPanel.dataset.status = officialStale ? 'unavailable' : official.status || 'unavailable';
+                const alerts = !officialStale && Array.isArray(official.active) ? official.active : [];
                 document.getElementById('official-headline').textContent = alerts.length
                     ? alerts.map(alert => alert.event).join(' · ')
+                    : officialStale ? 'Official alert status is not up to date — check weather.gov'
                     : official.status === 'clear' ? 'No official storm alert is active at the station'
                     : 'Official alert status unavailable';
                 document.getElementById('official-detail').textContent = alerts.length
-                    ? alerts.map(alert => alert.headline || `${alert.event} until ${new Date(alert.ends).toLocaleTimeString()}`).join(' · ')
+                    ? alerts.map(alert => alert.headline || `${alert.event} until ${new Date(alert.ends).toLocaleTimeString('en-US', { timeZone: 'America/New_York', timeStyle: 'short' })} Eastern`).join(' · ')
                     : official.error || 'Checked against National Weather Service alerts for the station coordinates.';
                 const learned = value.learned_model || {};
                 document.getElementById('learned-score').textContent = learned.current_probability == null
@@ -90,6 +96,7 @@
                 const response = await fetch('/weather/rain_evidence.json', { cache: 'no-store' });
                 if (!response.ok) throw new Error('Rain evidence unavailable');
                 const value = await response.json();
+                if (!(Date.now() - new Date(value.timestamp).getTime() <= 3600000)) throw new Error('Rain evidence is out of date');
                 const panel = document.getElementById('rain-status');
                 panel.dataset.status = value.level || 'unknown';
                 document.getElementById('rain-headline').textContent = value.headline || 'Local rain evidence';
@@ -97,7 +104,7 @@
                 document.getElementById('rain-detail').textContent = (value.evidence || []).join(' · ');
                 document.getElementById('rain-approach').textContent = `${value.approach_headline || 'Developing-rain signal unavailable'} · ${Number(value.approach_score || 0).toFixed(0)} / 100`;
             } catch (error) {
-                document.getElementById('rain-headline').textContent = 'Rain evidence unavailable';
+                document.getElementById('rain-headline').textContent = 'No current rain evidence';
             }
         }
         document.addEventListener('DOMContentLoaded', () => { loadOutlook(); loadRain(); });
@@ -146,7 +153,7 @@
                 <tr><td>Pressure</td><td>50</td><td>Pressure falls over one and three hours.</td></tr>
                 <tr><td>Humidity</td><td>20</td><td>Relative-humidity rise over one hour.</td></tr>
                 <tr><td>Temperature</td><td>10</td><td>Absolute temperature shift over one hour.</td></tr>
-                <tr><td>Camera light</td><td>10</td><td>Rapid daylight-only light reduction over 30 minutes.</td></tr>
+                <tr><td>Camera light</td><td>10</td><td>Rapid daylight-only light reduction over 30 minutes. Not scored in the last two hours before sunset.</td></tr>
                 <tr><td>Convergence</td><td>10</td><td>Pressure falling while humidity rises.</td></tr>
             </tbody>
         </table>

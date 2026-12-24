@@ -39,8 +39,8 @@ again. The former code re-matched every row on every run; with observations
 arriving in time order this gives the same values, except that it reset
 Verified_At of every row to the newest observation time.
 
-Generating the products still reads the whole ledger, because the all-time
-metrics and the leaderboard need every row.
+Generating the products reads the whole ledger only when its cache is missing,
+does not match, or is a day old; see "Product cache" below.
 
 Every write is flushed and fsynced. A partial last line left by an
 interrupted write is cut off before the next write; a whole row that only
@@ -55,6 +55,7 @@ import logging
 import os
 import re
 import textwrap
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,6 +89,14 @@ VERIFICATION_COLUMNS = ARCHIVE_COLUMNS + [
 ]
 
 KEYS = ["Issued_At", "Timestamp", "Model"]
+# Ledger columns that generate_verification_products() uses.
+PRODUCT_COLUMNS = KEYS + [
+    "Horizon_Minutes", "Predicted_Temperature_C", "Predicted_Humidity_percent",
+    "Actual_Temperature_C", "Actual_Humidity_percent",
+    "Temperature_Error_C", "Temperature_Absolute_Error_C", "Temperature_Squared_Error_C2",
+    "Humidity_Error_percent", "Humidity_Absolute_Error_percent", "Humidity_Squared_Error_percent2",
+    "Temperature_Interval_Hit", "Humidity_Interval_Hit",
+]
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 # Archive rows issued earlier than (newest Verified_At - VERIFY_LOOKBACK) are
 # not read by verify_matured_forecasts. Forecast horizons must stay shorter
@@ -567,6 +576,7 @@ def _all_archive_rows(archive_path: Path) -> pd.DataFrame:
 def _verify_by_full_rewrite(archive_path: Path, weather_data, verification_path: Path, reason: str) -> int:
     """The former algorithm: re-match every matured forecast and rewrite the ledger."""
     LOG.warning("%s: full rewrite (%s)", verification_path.name, reason)
+    _ledger_before[str(verification_path)] = (-1, -1)  # the product cache no longer applies
     archive = _all_archive_rows(archive_path)
     if archive.empty:
         return 0
@@ -794,6 +804,7 @@ def verify_matured_forecasts(archive_path, weather_data, verification_path) -> i
     """
     global _full_key_check
     archive_path, verification_path = Path(archive_path), Path(verification_path)
+    _ledger_before[str(verification_path)] = _file_mark(verification_path)
     side = pending_path(archive_path)
     try:
         _, pending_lines, _ = _read_pending(side)
@@ -879,6 +890,322 @@ def _append_verified(matched: pd.DataFrame, recent: pd.DataFrame | None, path: P
         return 0
     _write_rows(path, new_verified[VERIFICATION_COLUMNS], offset=layout.end, header=not layout.has_header)
     return len(new_verified)
+
+
+# --------------------------------------------------------------------------
+# Product cache
+#
+# The all-time metrics and the leaderboard need every ledger row, the other
+# products only the last 30 days. Two dotfiles beside the ledger avoid reading
+# all of it on every run; both can be deleted at any time:
+#   .<ledger>.cache.rows  the scored rows of the last 30 days, fixed-width binary
+#   .<ledger>.cache.npz   running all-time sums, and which ledger bytes they cover
+# Sums are added up row by row in ledger order, so continuing them gives exactly
+# the result of starting again. They are used only if the ledger had the size and
+# modification time recorded by the previous run before this run appended to it,
+# its last bytes and the checksum of the cached rows match, and every new row has
+# a later target than all rows before (which also means that a forecast and its
+# persistence partner are always in the same batch). Otherwise, and once a day,
+# everything is rebuilt from the ledger. The ledger itself is only read.
+# --------------------------------------------------------------------------
+
+CACHE_VERSION = 1
+CACHE_KEEP = pd.Timedelta(days=30)      # the longest scope that is computed from rows
+CACHE_MAX_AGE = pd.Timedelta(hours=24)
+_TAIL_CHECK = 1 << 16
+_VALUES = [
+    "Temperature_Absolute_Error_C", "Temperature_Squared_Error_C2", "Temperature_Error_C",
+    "Temperature_Interval_Hit", "Humidity_Absolute_Error_percent", "Humidity_Squared_Error_percent2",
+    "Humidity_Error_percent", "Humidity_Interval_Hit",
+]
+_ROW = np.dtype(
+    [("Issued_At", "<i8"), ("Timestamp", "<i8"), ("Model", "u1"), ("Horizon_Minutes", "<i4")]
+    + [(name, "u1" if name.endswith("_Hit") else "<f8") for name in PRODUCT_COLUMNS[4:]]
+)
+_PERIOD_US = 6 * 3600 * 1_000_000
+# (size, mtime) of a ledger when verify_matured_forecasts() of this process
+# started, i.e. before it appended anything.
+_ledger_before: dict = {}
+
+
+class _NotCacheable(Exception):
+    """The ledger holds something the cache cannot represent exactly."""
+
+
+@dataclass
+class _Totals:
+    """Running sums; each table is (sorted int64 keys, float64 rows [count, sums...])."""
+    models: list
+    first: int
+    latest: int
+    horizons: tuple   # key model * 100000 + horizon; count and _VALUES
+    pairs: tuple      # key model; count, abs. errors (T, H), persistence's (T, H)
+    periods: tuple    # key six-hour period * 256 + model; as pairs
+
+
+def _file_mark(path: Path) -> tuple:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return (0, 0)
+    return (stat.st_size, stat.st_mtime_ns)
+
+
+def _cache_paths(path: Path) -> tuple:
+    return path.with_name(f".{path.name}.cache.npz"), path.with_name(f".{path.name}.cache.rows")
+
+
+def _product_frame(source, **kwargs) -> pd.DataFrame:
+    """Scored rows in file order, with parsed times and numbers."""
+    # Only the columns used below are read, and the three key columns as
+    # categories: the ledger has millions of rows and most of the memory went
+    # into text columns that no product uses.
+    options = dict(usecols=PRODUCT_COLUMNS, dtype={key: "category" for key in KEYS})
+    frame = _read_complete_csv(source, **options) if isinstance(source, Path) else pd.read_csv(source, **options)
+    # A forecast without a value (seasonal when the observation 24 hours earlier
+    # is missing) cannot be scored; its interval "miss" and its persistence
+    # partner must not be counted either. The ledger keeps the row.
+    frame = frame.dropna(subset=["Predicted_Temperature_C", "Predicted_Humidity_percent"])
+    for column in ("Issued_At", "Timestamp"):
+        times = pd.Series(pd.to_datetime(frame[column].cat.categories, errors="coerce", utc=True))
+        frame[column] = times.reindex(frame[column].cat.codes).array  # code -1 (missing) gives NaT
+    frame["Model"] = frame["Model"].astype(object)
+    for column in PRODUCT_COLUMNS:
+        if column not in KEYS:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame
+
+
+def _to_rows(frame: pd.DataFrame, models: list) -> np.ndarray:
+    """Frame as fixed-width rows; new model names are added to ``models``."""
+    rows = np.empty(len(frame), dtype=_ROW)
+    if frame.empty:
+        return rows
+    if frame[KEYS].isna().any(axis=None):
+        raise _NotCacheable("row without a complete key")
+    numbers = [column for column in PRODUCT_COLUMNS if column not in KEYS]
+    if not np.isfinite(frame[numbers].to_numpy(dtype=float)).all():
+        raise _NotCacheable("row with a missing or non-finite value")
+    codes, names = pd.factorize(frame["Model"])
+    models.extend(name for name in names if name not in models)
+    if len(models) > 255:
+        raise _NotCacheable("too many model names")
+    rows["Model"] = np.array([models.index(name) for name in names])[codes]
+    for column in ("Issued_At", "Timestamp"):
+        rows[column] = frame[column].dt.as_unit("us").astype("int64").to_numpy()
+    for column in numbers:
+        rows[column] = frame[column].to_numpy()
+        if not np.array_equal(rows[column], frame[column].to_numpy()):
+            raise _NotCacheable(f"unexpected value in {column}")
+    return rows
+
+
+def _from_rows(rows: np.ndarray, models: list) -> pd.DataFrame:
+    """The rows as a frame in key order."""
+    data = {}
+    for column in PRODUCT_COLUMNS:
+        if column in ("Issued_At", "Timestamp"):
+            data[column] = pd.to_datetime(rows[column], unit="us", utc=True)
+        elif column == "Model":
+            data[column] = np.array(models, dtype=object)[rows[column]]
+        else:
+            data[column] = rows[column].astype("float64" if rows[column].dtype.kind == "f" else "int64")
+    # Appended batches are sorted per batch only; the key order makes the
+    # floating-point sums independent of how the rows were appended.
+    return pd.DataFrame(data).sort_values(KEYS).reset_index(drop=True)
+
+
+def _add_up(table, keys: np.ndarray, columns: list) -> tuple:
+    """Continue the per-key sums of ``table`` with new rows, one row after the other."""
+    old_keys, old = table if table is not None else (np.empty(0, "int64"), np.empty((0, len(columns) + 1)))
+    all_keys, group = np.unique(np.concatenate([old_keys, keys]), return_inverse=True)
+    out = np.empty((len(all_keys), len(columns) + 1))
+    for i, column in enumerate([np.ones(len(keys)), *columns]):
+        out[:, i] = np.bincount(group, weights=np.concatenate([old[:, i], column]), minlength=len(all_keys))
+    return all_keys, out
+
+
+def _add_rows(totals: _Totals | None, rows: np.ndarray, models: list) -> _Totals:
+    if not len(rows):
+        return totals
+    model = rows["Model"].astype("int64")
+    horizons = _add_up(totals and totals.horizons, model * 100000 + rows["Horizon_Minutes"], [rows[c] for c in _VALUES])
+    errors = ["Temperature_Absolute_Error_C", "Humidity_Absolute_Error_percent"]
+    frame = pd.DataFrame({name: rows[name] for name in ["Issued_At", "Timestamp", *errors]})
+    base = models.index("persistence") if "persistence" in models else -1
+    paired = frame.assign(model=model).merge(
+        frame[model == base], on=["Issued_At", "Timestamp"], how="inner", suffixes=("", "_persistence"))
+    columns = [paired[name].to_numpy() for name in [*errors, *(f"{name}_persistence" for name in errors)]]
+    code = paired["model"].to_numpy()
+    first, latest = int(rows["Timestamp"].min()), int(rows["Timestamp"].max())
+    return _Totals(
+        models, first if totals is None else min(first, totals.first),
+        latest if totals is None else max(latest, totals.latest), horizons,
+        _add_up(totals and totals.pairs, code, columns),
+        _add_up(totals and totals.periods, paired["Timestamp"].to_numpy() // _PERIOD_US * 256 + code, columns),
+    )
+
+
+def _tail_checksum(path: Path, end: int) -> int:
+    with path.open("rb") as handle:
+        handle.seek(max(0, end - _TAIL_CHECK))
+        return zlib.crc32(handle.read(end - handle.tell()))
+
+
+def _save_cache(path: Path, totals: _Totals, *, end: int, mark: tuple, built: str,
+                rows: np.ndarray, kept_bytes: int, kept_checksum: int) -> None:
+    """Append ``rows`` after the first ``kept_bytes`` of the rows file (0: new file), then the state."""
+    state_path, rows_path = _cache_paths(path)
+    data = rows.tobytes()
+    if kept_bytes:
+        with rows_path.open("r+b") as handle:
+            handle.truncate(kept_bytes)
+            handle.seek(kept_bytes)
+            handle.write(data)
+            handle.flush(); os.fsync(handle.fileno())
+    else:
+        _atomic_bytes(rows_path, data)
+    state = {
+        "version": CACHE_VERSION, "row_format": repr(_ROW.descr), "end": end, "mark": list(mark), "built": built,
+        "tail_checksum": _tail_checksum(path, end), "rows_bytes": kept_bytes + len(data),
+        "rows_checksum": zlib.crc32(data, kept_checksum), "models": totals.models,
+        "first": totals.first, "latest": totals.latest,
+    }
+    arrays = {}
+    for name in ("horizons", "pairs", "periods"):
+        arrays[f"{name}_keys"], arrays[name] = getattr(totals, name)
+    buffer = io.BytesIO()
+    np.savez(buffer, state=np.array(json.dumps(state)), **arrays)
+    _atomic_bytes(state_path, buffer.getvalue())
+
+
+def _load_cache(path: Path, end: int, before: tuple):
+    """(state, totals, rows) if the cache describes the ledger as it was; raises ValueError otherwise."""
+    state_path, rows_path = _cache_paths(path)
+    if not state_path.exists():
+        raise ValueError("no cache")
+    try:
+        with np.load(state_path, allow_pickle=False) as stored:
+            state = json.loads(str(stored["state"]))
+            tables = [(stored[f"{name}_keys"], stored[name]) for name in ("horizons", "pairs", "periods")]
+        if state["version"] != CACHE_VERSION or state["row_format"] != repr(_ROW.descr):
+            raise ValueError("other cache version")
+        if tuple(state["mark"]) != before or state["end"] > end:
+            raise ValueError("ledger changed outside this pipeline")
+        if state["tail_checksum"] != _tail_checksum(path, state["end"]):
+            raise ValueError("ledger content differs")
+        with rows_path.open("rb") as handle:
+            data = handle.read(state["rows_bytes"])
+        if len(data) != state["rows_bytes"] or zlib.crc32(data) != state["rows_checksum"]:
+            raise ValueError("cached rows damaged")
+        totals = _Totals(list(state["models"]), state["first"], state["latest"], *tables)
+        return state, totals, np.frombuffer(data, dtype=_ROW)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"unreadable cache: {type(exc).__name__}") from exc
+
+
+def _same_totals(a: _Totals, b: _Totals) -> bool:
+    return (a.first, a.latest) == (b.first, b.latest) and a.models == b.models and all(
+        np.array_equal(x, y) for name in ("horizons", "pairs", "periods")
+        for x, y in zip(getattr(a, name), getattr(b, name)))
+
+
+def _continue_cache(path: Path, layout: _Layout, before: tuple):
+    """Totals and recent rows from the cache plus the ledger rows after it."""
+    state, totals, kept = _load_cache(path, layout.end, before)
+    models = list(totals.models)
+    with path.open("rb") as handle:
+        handle.seek(state["end"])
+        data = handle.read(layout.end - state["end"])
+    new = _to_rows(_product_frame(io.BytesIO(_header(VERIFICATION_COLUMNS) + data)), models)
+    if len(new) and new["Timestamp"].min() <= totals.latest:
+        raise ValueError("a new row has an earlier target than cached rows")
+    return state, _add_rows(totals, new, models), kept, new
+
+
+def _product_data(path: Path, layout: _Layout):
+    """(totals, rows of at least the last 30 days), from the cache where possible."""
+    current = _file_mark(path)
+    before = _ledger_before.pop(str(path), current)
+    now = pd.Timestamp.now(tz="UTC")
+    cached = None
+    try:
+        cached = _continue_cache(path, layout, before)
+        state, totals, kept, new = cached
+        age = now - pd.Timestamp(state["built"])
+        reason = None if pd.Timedelta(0) <= age < CACHE_MAX_AGE else "daily rebuild"
+    except ValueError as exc:
+        reason = str(exc)
+    if reason is None:
+        save = dict(built=state["built"], rows=new, kept_bytes=state["rows_bytes"], kept_checksum=state["rows_checksum"])
+        rows = np.concatenate([kept, new])
+    else:
+        LOG.info("%s: reading the whole ledger (%s)", path.name, reason)
+        models = []
+        everything = _to_rows(_product_frame(path), models)
+        totals = _add_rows(None, everything, models)
+        if totals is None:
+            return None, everything
+        if cached is not None and not _same_totals(cached[1], totals):
+            LOG.warning("%s: the cached sums differed from the ledger; replaced", path.name)
+        rows = everything[everything["Timestamp"] >= totals.latest - CACHE_KEEP // pd.Timedelta(microseconds=1)]
+        save = dict(built=now.isoformat(), rows=rows, kept_bytes=0, kept_checksum=0)
+    if reason is not None or len(new) or before != current:
+        try:
+            _save_cache(path, totals, end=layout.end, mark=current, **save)
+        except OSError as exc:
+            LOG.warning("%s: product cache not saved: %s", path.name, exc)
+    return totals, rows
+
+
+def _all_time_metrics(totals: _Totals) -> dict:
+    """What _scope_metrics() gives for every ledger row."""
+    output = {"models": {}, "bias_correction_candidates": {}}
+    keys, table = totals.horizons
+    pair_keys, pairs = totals.pairs
+    for name in sorted(totals.models):
+        code = totals.models.index(name)
+        horizons, bias, total = {}, {}, 0
+        for key in np.flatnonzero(keys // 100000 == code):
+            horizon, count = int(keys[key] % 100000), int(table[key, 0])
+            t_abs, t_sq, t_err, t_hit, h_abs, h_sq, h_err, h_hit = (float(v) for v in table[key, 1:] / count)
+            total += count
+            horizons[str(horizon)] = {
+                "count": count,
+                "temperature_mae_c": t_abs, "temperature_rmse_c": float(np.sqrt(t_sq)), "temperature_bias_c": t_err,
+                "temperature_interval_coverage": t_hit,
+                "humidity_mae_percent": h_abs, "humidity_rmse_percent": float(np.sqrt(h_sq)),
+                "humidity_bias_percent": h_err, "humidity_interval_coverage": h_hit,
+            }
+            if horizon in (60, 180, 300):
+                bias[str(horizon)] = {"temperature_c": t_err, "humidity_percent": h_err, "count": count}
+        skills = [None, None]
+        for row in pairs[pair_keys == code]:
+            t_model, h_model, t_base, h_base = row[1:] / row[0]
+            skills = [float(m / b) if b > 0 else None for m, b in ((t_model, t_base), (h_model, h_base))]
+        output["models"][name] = {
+            "count": total, "temperature_skill_vs_persistence": skills[0],
+            "humidity_skill_vs_persistence": skills[1], "horizons": horizons,
+        }
+        output["bias_correction_candidates"][name] = bias
+    return output
+
+
+def _leaderboard_series(totals: _Totals) -> dict:
+    """{model: (six-hour periods, combined error relative to persistence)}"""
+    series = {}
+    keys, table = totals.periods
+    means = table[:, 1:] / table[:, :1]
+    for name in sorted(totals.models):
+        rows = np.flatnonzero((keys % 256 == totals.models.index(name)) & (means[:, 2] > 0) & (means[:, 3] > 0))
+        if len(rows):
+            series[name] = (
+                tuple(pd.to_datetime(keys[rows] // 256 * _PERIOD_US, unit="us", utc=True)),
+                tuple(0.5 * (means[rows, 0] / means[rows, 2] + means[rows, 1] / means[rows, 3])),
+            )
+    return series
 
 
 # --------------------------------------------------------------------------
@@ -1014,24 +1341,30 @@ def generate_verification_products(
     if not path.exists():
         metrics = {"status": "collecting", "verified_forecasts": 0, "scopes": {}}
         _atomic_json(metrics, Path(metrics_path)); placeholders("Collecting the first completed forecasts…"); return metrics
-    # All-time metrics and the leaderboard need every verified row.
-    frame = _read_complete_csv(path)
+    layout = _ledger_layout(path, VERIFICATION_COLUMNS)
+    totals = None
+    try:
+        if layout is None or layout.end != path.stat().st_size:
+            raise _NotCacheable("unexpected header or an incomplete last line")
+        totals, rows = _product_data(path, layout)
+        frame = _from_rows(rows, totals.models if totals else [])
+    except _NotCacheable as exc:
+        LOG.warning("%s: computing from every row without the cache (%s)", path.name, exc)
+        frame = _product_frame(path).sort_values(KEYS).reset_index(drop=True)
     if frame.empty:
         metrics = {"status": "collecting", "verified_forecasts": 0, "scopes": {}}
         _atomic_json(metrics, Path(metrics_path)); placeholders("Collecting the first completed forecasts…"); return metrics
-    # Appended batches are sorted per batch only; restore the former key order
-    # so that floating-point sums (and every published number) are unchanged.
-    frame = frame.sort_values(KEYS).reset_index(drop=True)
-    frame["Timestamp"] = pd.to_datetime(frame["Timestamp"], errors="coerce", utc=True)
-    for column in VERIFICATION_COLUMNS:
-        if column not in {"Issued_At", "Timestamp", "Observed_At", "Verified_At", "Model", "Model_Training_End"}:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
     latest = frame["Timestamp"].max()
     scopes = {}
     for label, delta in (("24_hours", "24h"), ("7_days", "7d"), ("30_days", "30d"), ("all", None)):
+        if delta is None and totals is not None:
+            scopes[label] = _all_time_metrics(totals)
+            continue
         subset = frame if delta is None else frame[frame["Timestamp"] >= latest - pd.Timedelta(delta)]
         scopes[label] = _scope_metrics(subset)
-    metrics = {"status": "active", "generated_at": pd.Timestamp.now(tz="UTC").isoformat(), "verified_forecasts": int(len(frame)), "first_target": frame["Timestamp"].min().isoformat(), "latest_target": latest.isoformat(), "scopes": scopes}
+    count = len(frame) if totals is None else int(totals.horizons[1][:, 0].sum())
+    first = frame["Timestamp"].min() if totals is None else pd.Timestamp(totals.first, unit="us", tz="UTC")
+    metrics = {"status": "active", "generated_at": pd.Timestamp.now(tz="UTC").isoformat(), "verified_forecasts": count, "first_target": first.isoformat(), "latest_target": latest.isoformat(), "scopes": scopes}
     _atomic_json(metrics, Path(metrics_path))
 
     recent = frame[frame["Timestamp"] >= latest - pd.Timedelta(days=7)]
@@ -1057,7 +1390,9 @@ def generate_verification_products(
         limits=ax.get_xlim(); low=min(limits[0],ax.get_ylim()[0]); high=max(limits[1],ax.get_ylim()[1]); ax.plot([low,high],[low,high],linestyle="--",color=COLORS["white"],lw=1,label="Perfect"); ax.set_xlabel(f"Actual {label}"); ax.set_ylabel(f"Predicted {label}"); ax.grid(alpha=.55); ax.legend(fontsize=8)
     add_figure_header(fig, "PREDICTED VERSUS OBSERVED  |  LAST 7 DAYS"); fig.tight_layout(rect=(0,0,1,.945), pad=.7); tmp=f"{scatter_plot}.tmp.png"; fig.savefig(tmp,dpi=120); plt.close(fig); os.replace(tmp,scatter_plot)
 
-    if leaderboard_plot:
+    if leaderboard_plot and totals is not None:
+        _draw_leaderboard(_leaderboard_series(totals), leaderboard_plot)
+    elif leaderboard_plot:
         leaderboard = frame.copy()
         leaderboard["period"] = leaderboard["Timestamp"].dt.floor("6h")
         persistence_rows = leaderboard[leaderboard["Model"] == "persistence"][[

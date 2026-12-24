@@ -10,6 +10,7 @@ Implemented alerts:
 import os
 import datetime
 import smtplib
+import time
 import glob
 from zoneinfo import ZoneInfo
 from email.utils import format_datetime, make_msgid
@@ -34,7 +35,11 @@ SUBSCRIBERS_PATH          = "/media/data4/JBOD_remainder/.weather_station_privat
 LAST_SUMMARY_FILE         = "/media/data/weather_station/last_daily_summary.txt"
 
 EMAIL_TZ = ZoneInfo("America/New_York")
+SUMMARY_HOUR = 7  # Eastern; the hourly check sends at the first run after this
 PREDICTIONS_PATH = "/media/data/weather_station/predictions.csv"
+
+SMTP_TIMEOUT_SECONDS = 60
+RETRY_DELAYS_SECONDS = (60, 600)
 
 
 def email_now():
@@ -101,6 +106,11 @@ def format_value(value):
     return str(value)
 
 
+def format_reading(value, unit=""):
+    """Format a sensor value with its unit, or say plainly that there is none."""
+    return "unavailable" if pd.isna(value) else f"{format_value(value)}{unit}"
+
+
 def get_latest_image(image_dir):
     """Return the most recently modified .jpg in image_dir, or None."""
     try:
@@ -131,31 +141,46 @@ def get_weather_summary():
         humidity, humidity_avg, _, _ = metric("Ambient_Humidity_percent")
         pressure, pressure_avg, _, _ = metric("Secondary_Pressure_hPa")
         lux, lux_avg, _, lux_max = metric("Camera_Lux")
-        sensor = "BME280" if pd.notna(recent.get("BME280_Pressure_hPa")) else "BME680 (historical)"
+        if pd.notna(recent.get("BME280_Pressure_hPa")):
+            sensor = "BME280"
+        elif pd.notna(recent.get("BME680_Pressure_hPa")):
+            sensor = "BME680 (historical)"
+        else:
+            sensor = "no current sensor reading"
+        temp_text = "unavailable" if pd.isna(temp) else (
+            f"{format_value(temp)}°C ({format_value(temp * 9/5 + 32)}°F)"
+        )
+        age = email_now() - recent["Timestamp"]
+        notice = ""
+        if age > datetime.timedelta(hours=1):
+            notice = (
+                f"\nNOTE: the station has sent no new data for {age.total_seconds() / 3600:.1f} hours."
+                "\nThe values below are its last readings, not current conditions."
+            )
 
         return f"""
 WEATHER STATION SUMMARY
 ======================
-Latest observation: {email_timestamp(recent['Timestamp'])}
+Latest observation: {email_timestamp(recent['Timestamp'])}{notice}
 
 Ambient Temperature:
-  Current: {format_value(temp)}°C ({format_value(temp * 9/5 + 32)}°F)
-  24h Max: {format_value(temp_max)}°C
-  24h Min: {format_value(temp_min)}°C
-  24h Avg: {format_value(temp_avg)}°C
+  Current: {temp_text}
+  24h Max: {format_reading(temp_max, '°C')}
+  24h Min: {format_reading(temp_min, '°C')}
+  24h Avg: {format_reading(temp_avg, '°C')}
 
 Ambient Humidity:
-  Current: {format_value(humidity)}%
-  24h Avg: {format_value(humidity_avg)}%
+  Current: {format_reading(humidity, '%')}
+  24h Avg: {format_reading(humidity_avg, '%')}
 
 Pressure ({sensor}):
-  Current: {format_value(pressure)} hPa
-  24h Avg: {format_value(pressure_avg)} hPa
+  Current: {format_reading(pressure, ' hPa')}
+  24h Avg: {format_reading(pressure_avg, ' hPa')}
 
 Camera Light:
-  Current: {format_value(lux)} lx
-  24h Max: {format_value(lux_max)} lx
-  24h Avg: {format_value(lux_avg)} lx"""
+  Current: {format_reading(lux, ' lx')}
+  24h Max: {format_reading(lux_max, ' lx')}
+  24h Avg: {format_reading(lux_avg, ' lx')}"""
     except Exception as e:
         return f"Error generating weather summary: {str(e)}"
 
@@ -200,8 +225,12 @@ def get_forecast_summary(now=None):
         return heading + f"\nForecast unavailable: {exc}"
 
 
-def send_daily_summary(config, recipients):
-    """Send a summary without reading or changing scheduling state."""
+def deliver_daily_summary(config, recipients):
+    """Send a summary and return the recipients that could not be reached.
+
+    When some recipients succeed, the failed ones are retried here, so nobody
+    receives the same summary twice. When all fail, the next hourly run retries.
+    """
     now = email_now()
     subject = f"Daily Weather Summary - {now.strftime('%Y-%m-%d')}"
     body = (
@@ -210,25 +239,39 @@ def send_daily_summary(config, recipients):
         f"\n{get_weather_summary()}\n\n{get_forecast_summary(now)}\n"
     )
     weather_image = get_latest_image(WEATHER_IMAGE_DIR)
-    results = [send_email_with_images(
-        subject, body, email_to=addr, config=config, image_paths=[weather_image],
-    ) for addr in recipients]
-    return bool(results) and all(results)
+    failed = list(recipients)
+    for delay in (0, *RETRY_DELAYS_SECONDS):
+        time.sleep(delay)
+        failed = [addr for addr in failed if not send_email_with_images(
+            subject, body, email_to=addr, config=config, image_paths=[weather_image],
+        )]
+        if not failed or len(failed) == len(recipients):
+            break
+    return failed
+
+
+def send_daily_summary(config, recipients):
+    """Send a summary without reading or changing scheduling state."""
+    return bool(recipients) and not deliver_daily_summary(config, recipients)
 
 
 # --- Daily Summary ---
 
 
 def check_daily_summary():
-    """Return True if no summary has been sent in the last 12-30 hours."""
+    """Return True once per Eastern calendar day, from SUMMARY_HOUR onwards."""
     now = datetime.datetime.now()
+    today = email_now()
+    if today.hour < SUMMARY_HOUR:
+        print(f"Skipping daily summary - before {SUMMARY_HOUR}:00 Eastern")
+        return False, "Before the daily send time"
     if os.path.exists(LAST_SUMMARY_FILE):
         try:
             with open(LAST_SUMMARY_FILE) as f:
                 last_sent = datetime.datetime.fromisoformat(f.read().strip())
-            elapsed = now - last_sent
-            if elapsed < datetime.timedelta(hours=np.random.uniform(12, 30)):
-                print(f"Skipping daily summary - last one sent {elapsed.total_seconds() / 3600:.1f} hours ago")
+            # The file holds the server's local time without an offset.
+            if last_sent.astimezone(EMAIL_TZ).date() >= today.date():
+                print("Skipping daily summary - already sent today")
                 return False, "Daily summary sent recently"
         except Exception as e:
             print(f"Error reading last summary timestamp: {e}")
@@ -236,8 +279,22 @@ def check_daily_summary():
         with open(LAST_SUMMARY_FILE, "w") as f:
             f.write(now.isoformat())
     except Exception as e:
-        print(f"Error updating last summary timestamp: {e}")
+        # Without this record every hourly run would send another copy.
+        print(f"Error updating last summary timestamp, not sending: {e}")
+        return False, "Could not record the send time"
     return True, f"Daily summary report for {now.strftime('%Y-%m-%d')}"
+
+
+def restore_last_summary(previous):
+    """Put back the earlier send time so that the next hourly run tries again."""
+    try:
+        if previous is None:
+            os.remove(LAST_SUMMARY_FILE)
+        else:
+            with open(LAST_SUMMARY_FILE, "w") as f:
+                f.write(previous)
+    except OSError as e:
+        print(f"Error restoring last summary timestamp: {e}")
 
 
 # --- Email / Logging ---
@@ -263,7 +320,7 @@ def send_email_with_images(subject, body, email_to, config, image_paths=None):
                 print(f"Error attaching image {img_path}: {e}")
 
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_SECONDS) as s:
             s.login(config["smtp_user"], config["smtp_password"])
             s.send_message(msg)
         return True
@@ -293,13 +350,26 @@ def main():
     sub_emails = get_subscribers(fallback=config["alert_emails"][:1])
     print(f"Total of email subscribers: {len(sub_emails)}")
 
+    if not sub_emails:
+        print("No subscribers; nothing to send.")
+        return 0
+
     # Daily summary
+    try:
+        with open(LAST_SUMMARY_FILE) as f:
+            previous = f.read()
+    except OSError:
+        previous = None
     triggered, message = check_daily_summary()
     if triggered:
         print("Generating daily summary report...")
-        sent = send_daily_summary(config, sub_emails)
-        log_alert("DAILY_SUMMARY", message, sent)
-        print("Daily summary email sent.")
+        failed = deliver_daily_summary(config, sub_emails)
+        if len(failed) == len(sub_emails):
+            restore_last_summary(previous)
+        if failed:
+            message += f" ({len(failed)} of {len(sub_emails)} recipients failed)"
+        log_alert("DAILY_SUMMARY", message, not failed)
+        print("Daily summary email sent." if not failed else f"Daily summary: {message}")
 
     print("Alert check completed.")
     return 0

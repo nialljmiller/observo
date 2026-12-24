@@ -14,9 +14,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from daylight import evening_light
 from plot_theme import COLORS, add_figure_header, apply_weather_plot_theme
 
 apply_weather_plot_theme()
+
+# The light is compared with three hours earlier, so the normal dusk affects the
+# score from about three hours before sunset; it is not scored from then on.
+EVENING_LIGHT_HOURS = 3.0
 
 HISTORY_COLUMNS = [
     "Timestamp", "Score", "Approach_Score", "Score_Change_1h", "Level", "Humidity_percent", "Humidity_Change_1h_percent",
@@ -63,10 +68,12 @@ def calculate_rain_evidence(data: pd.DataFrame) -> dict:
     temp_3h = t0 - t3 if np.isfinite(t0) and np.isfinite(t3) else np.nan
     light_ratio = lux / lux3 if np.isfinite(lux) and np.isfinite(lux3) and lux3 >= 500 and lux >= 50 else np.nan
 
+    light_scored = np.isfinite(light_ratio) and not evening_light(latest, EVENING_LIGHT_HOURS)
+
     humidity_level = min(25.0, max(0.0, (humidity - 65.0) * 25.0 / 25.0)) if np.isfinite(humidity) else 0.0
     humidity_rise = min(25.0, max(0.0, humidity_change) * 25.0 / 8.0) if np.isfinite(humidity_change) else 0.0
     cooling = min(20.0, max(0.0, -temp_1h) * 20.0 / 2.0) if np.isfinite(temp_1h) else 0.0
-    light_drop = min(15.0, max(0.0, 1.0 - light_ratio) * 15.0 / .7) if np.isfinite(light_ratio) else 0.0
+    light_drop = min(15.0, max(0.0, 1.0 - light_ratio) * 15.0 / .7) if light_scored else 0.0
     convergence = 15.0 if humidity_change >= 3.0 and temp_1h <= -.5 else 0.0
     score = min(100.0, humidity_level + humidity_rise + cooling + light_drop + convergence)
     if score >= 70:
@@ -77,11 +84,14 @@ def calculate_rain_evidence(data: pd.DataFrame) -> dict:
         level, headline = "damp", "Humid or changing conditions"
     else:
         level, headline = "dry", "No strong local rain signal"
+    if not np.isfinite(humidity):
+        # Humidity carries most of the score; without it a low score says nothing.
+        level, headline = "unknown", "Rain signal not available: no humidity reading"
     evidence = []
     if np.isfinite(humidity): evidence.append(f"Humidity {humidity:.0f}%")
     if np.isfinite(humidity_change): evidence.append(f"1-hour humidity change {humidity_change:+.1f} points")
     if np.isfinite(temp_1h): evidence.append(f"1-hour temperature change {temp_1h:+.1f} °C")
-    if np.isfinite(light_ratio): evidence.append(f"Light {100 * light_ratio:.0f}% of three hours earlier")
+    if light_scored: evidence.append(f"Light {100 * light_ratio:.0f}% of three hours earlier")
     return {
         "timestamp": latest.isoformat(), "score": round(score, 1), "level": level,
         "headline": headline, "evidence": evidence,
@@ -118,6 +128,9 @@ def calculate_rain_stream(data: pd.DataFrame) -> dict:
     else:
         current["approach_level"] = "quiet"
         current["approach_headline"] = "No strong developing-rain signal"
+    if current["level"] == "unknown":
+        current["approach_level"] = "unknown"
+        current["approach_headline"] = "Developing-rain signal not available"
     return current
 
 
@@ -138,14 +151,31 @@ def _write_json(value, path):
     os.replace(temporary, path)
 
 
+def _sync(path) -> None:
+    """Force a finished file to disk before it replaces the good copy. Without
+    this a power cut or disk fault can leave an empty file under the final name,
+    and an empty history stops these products until someone repairs it."""
+    descriptor = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _update_history(data, current, path):
     old = pd.read_csv(path) if path.exists() else pd.DataFrame(columns=HISTORY_COLUMNS)
-    latest = pd.to_datetime(old.get("Timestamp"), errors="coerce", utc=True).max() if not old.empty else pd.NaT
+    # The CSV holds "YYYY-MM-DD HH:MM:SS+00:00", new rows ISO "T" timestamps. Without
+    # format="mixed" pandas applies the first row's format to all rows and turns
+    # every new row into NaT, which dropped it (no row was added after 2026-10-05).
+    latest = pd.to_datetime(old["Timestamp"], format="mixed", errors="coerce", utc=True).max() if not old.empty else pd.NaT
     rows = []
     frame = data.sort_values("Timestamp").reset_index(drop=True)
     frame["Timestamp"] = pd.to_datetime(frame["Timestamp"], errors="coerce", utc=True)
-    if pd.isna(latest):
+    if pd.isna(latest) or frame.Timestamp.max() - latest > pd.Timedelta(minutes=30):
+        # Empty history, or a gap: reconstruct up to 7 days, only after the last row.
         recent = frame[frame.Timestamp >= frame.Timestamp.max() - pd.Timedelta(days=7)]
+        if pd.notna(latest):
+            recent = recent[recent.Timestamp > latest]
         targets = recent.assign(Bucket=recent.Timestamp.dt.floor("15min")).drop_duplicates("Bucket", keep="last").index
         for index in targets:
             start = frame.Timestamp.searchsorted(frame.loc[index, "Timestamp"] - pd.Timedelta(hours=3, minutes=20))
@@ -157,11 +187,12 @@ def _update_history(data, current, path):
         [old.dropna(axis=1, how="all"), incoming.dropna(axis=1, how="all")], ignore_index=True,
     )
     combined = combined.reindex(columns=HISTORY_COLUMNS)
-    combined["Timestamp"] = pd.to_datetime(combined.Timestamp, errors="coerce", utc=True)
+    combined["Timestamp"] = pd.to_datetime(combined.Timestamp, format="mixed", errors="coerce", utc=True)
     combined = combined.dropna(subset=["Timestamp"]).drop_duplicates("Timestamp", keep="last").sort_values("Timestamp")
     combined = combined[combined.Timestamp >= combined.Timestamp.max() - pd.Timedelta(days=400)]
     temporary = path.with_suffix(".csv.tmp")
     combined.to_csv(temporary, index=False)
+    _sync(temporary)
     os.replace(temporary, path)
     return combined
 

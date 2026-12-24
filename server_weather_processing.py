@@ -13,11 +13,11 @@ America/New_York.
 """
 
 import csv
-import glob
 import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -671,6 +671,29 @@ def _add_fahrenheit_axis(ax, *, difference=False):
     return fahrenheit_ax
 
 
+MAX_PLOT_ROWS = 10_000
+
+
+def _thin_for_plot(data: pd.DataFrame) -> pd.DataFrame:
+    """Every n-th row (at most about MAX_PLOT_ROWS), always including the last,
+    plus every row around a fog or frost level change so no short event is lost.
+
+    The curves are 5-minute means of 30-second rows on figures 1,800 pixels
+    wide; for the month plots n is 8, so a spike in a mean may be drawn lower.
+    """
+    step = math.ceil(len(data) / MAX_PLOT_ROWS)
+    if step <= 1:
+        return data
+    keep = np.zeros(len(data), dtype=bool)
+    keep[::-step] = True
+    for column in ("Fog_Risk_Level", "Frost_Risk_Level"):
+        if column in data:
+            changed = np.flatnonzero(np.diff(data[column].to_numpy(dtype=float)))
+            keep[changed] = True
+            keep[changed + 1] = True
+    return data[keep]
+
+
 def _prepare_prediction_overlay(predict_data: pd.DataFrame, last_real_timestamp) -> pd.DataFrame:
     if predict_data is None or predict_data.empty:
         return pd.DataFrame(columns=["Timestamp", "Predicted_Temperature_C"])
@@ -1271,18 +1294,40 @@ th, td {{ border: 1px solid black; padding: 8px; text-align: center; }}
     _safe_atomic_text_write(output_file, html)
 
 
+_CAMERA_IMAGE_NAME = re.compile(r"\d{8}_\d{6}\.jpg")
+
+
+def _camera_images(image_dir):
+    """Paths of the camera images in order of the UTC capture time in their names.
+
+    Uses names only: a stat() of every image costs several seconds per pass on
+    the NTFS data disk.
+    """
+    try:
+        names = os.listdir(image_dir)
+    except FileNotFoundError:
+        return []
+    return [os.path.join(image_dir, name)
+            for name in sorted(names) if _CAMERA_IMAGE_NAME.fullmatch(name)]
+
+
+def _newest_camera_image(image_dir):
+    """Newest camera image, ignoring names over a day ahead (wrong Pi clock)."""
+    limit = time.strftime("%Y%m%d_%H%M%S.jpg", time.gmtime(time.time() + 86400))
+    for path in reversed(_camera_images(image_dir)):
+        if os.path.basename(path) <= limit:
+            return path
+    return None
+
+
 def save_latest_copy(
     image_dir,
     output_name="latest.jpg",
     thumbnail_name="latest_thumbnail.jpg",
 ):
-    image_files = [
-        p for p in glob.glob(os.path.join(image_dir, "*.jpg"))
-        if os.path.basename(p) not in {output_name, thumbnail_name}
-    ]
-    if not image_files:
+    latest_file = _newest_camera_image(image_dir)
+    if latest_file is None:
         return False
-    latest_file = max(image_files, key=os.path.getmtime)
     tmp = os.path.join(image_dir, f".{output_name}.tmp")
     shutil.copy2(latest_file, tmp)
     os.replace(tmp, os.path.join(image_dir, output_name))
@@ -1324,9 +1369,8 @@ def _font(size):
 
 
 def _latest_source_image_mtime(image_dir):
-    paths = [p for p in glob.glob(os.path.join(image_dir, "*.jpg"))
-             if os.path.basename(p) not in {"latest.jpg", "latest_thumbnail.jpg"}]
-    return max((os.path.getmtime(path) for path in paths), default=None)
+    latest_file = _newest_camera_image(image_dir)
+    return None if latest_file is None else os.path.getmtime(latest_file)
 
 
 def _video_needs_update(image_dir, output_video, minimum_age=None):
@@ -1346,7 +1390,10 @@ def _generate_webm_with_plot(image_dir, output_video, data, lookback, fps):
     now = pd.Timestamp.now(tz="UTC")
     start = now - pd.Timedelta(lookback)
     images = []
-    for path in glob.glob(os.path.join(image_dir, "*.jpg")):
+    first_name = start.strftime("%Y%m%d_%H%M%S.jpg")
+    for path in _camera_images(image_dir):
+        if os.path.basename(path) < first_name:
+            continue
         ts = _parse_image_timestamp(path)
         if ts is not None and start <= ts <= now:
             images.append((path, ts))
@@ -1911,6 +1958,7 @@ def main():
         subset = master_data[
             master_data["Timestamp"] >= max_timestamp - pd.Timedelta(delta)
         ].copy()
+        subset = _thin_for_plot(subset)
         generate_plots(
             subset,
             predict_data,

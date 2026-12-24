@@ -1,6 +1,7 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+    <meta charset="utf-8">
     <title>Weather Station Data</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
@@ -633,6 +634,9 @@
                 const response = await fetch('/weather/storm_warning.json', { cache: 'no-store' });
                 if (!response.ok) throw new Error('Storm outlook is unavailable');
                 const outlook = await response.json();
+                // Without new uploads this file is not rewritten, so check its age.
+                const isCurrent = time => Date.now() - new Date(time).getTime() <= 3600000;
+                if (!isCurrent(outlook.timestamp)) throw new Error('Storm outlook is out of date');
                 panel.dataset.level = outlook.level || 'unknown';
                 document.getElementById('storm-headline').textContent = outlook.headline || 'Local storm outlook';
                 document.getElementById('storm-horizon').textContent = outlook.horizon || '';
@@ -642,7 +646,9 @@
                 const evidence = Array.isArray(outlook.evidence) ? outlook.evidence.slice(0, 2) : [];
                 const official = outlook.official_alerts || {};
                 const active = Array.isArray(official.active) ? official.active : [];
-                const officialText = active.length
+                const officialText = !isCurrent(official.refreshed_at)
+                    ? 'Official NWS alert status is not up to date'
+                    : active.length
                     ? `Official: ${active.map(alert => alert.event).join(', ')}`
                     : official.status === 'clear' ? 'No official NWS storm alert at the station' : '';
                 const learned = outlook.learned_model || {};
@@ -790,7 +796,7 @@
     <div class="subscribe-block">
         <h3>Subscribe to the daily weather summary</h3>
         <form action="subscribe.php" method="post">
-            <input type="email" name="email" required placeholder="Your email address">
+            <input type="email" name="email" aria-label="Email address" autocomplete="email" required placeholder="Your email address">
             <button type="submit">Subscribe</button>
         </form>
     </div>

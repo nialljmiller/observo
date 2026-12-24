@@ -135,6 +135,13 @@ def train_random_forest(history: pd.DataFrame, alerts: pd.DataFrame, random_stat
     return model, report
 
 
+def has_validated_skill(report: dict) -> bool:
+    """Whether later-in-time validation found any warning period at the 50 % threshold.
+    With precision and recall 0 the forest detected none, so its output is not published."""
+    validation = report.get("validation") or {}
+    return bool((validation.get("recall") or 0) > 0 and (validation.get("precision") or 0) > 0)
+
+
 def predict_probability(model, outlook: dict) -> float:
     metrics, components = outlook["metrics"], outlook["components"]
     values = {
@@ -236,7 +243,10 @@ def update_daily_model(history, alerts, outlook, base_dir, now=None, local_tz=No
             os.replace(temporary, model_path)
         _atomic_json(report, report_path)
         previous = report
-    if model_path.exists():
+    if not has_validated_skill(previous):
+        previous["current_probability"] = None
+        previous["probability_withheld"] = "No confirmed warning period was detected in chronological validation"
+    elif model_path.exists():
         try:
             with model_path.open("rb") as handle:
                 model = pickle.load(handle)

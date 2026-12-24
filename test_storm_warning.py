@@ -43,6 +43,48 @@ class StormWarningTests(unittest.TestCase):
         result = calculate_storm_outlook(data)
         self.assertIsNone(result["metrics"]["daylight_lux_ratio"])
 
+    def test_normal_dusk_is_not_scored_but_daytime_darkening_is(self):
+        from unittest import mock
+        from daylight import hours_to_sunset
+        place = (40.0, -75.0)
+        # Near Philadelphia, where sunset on 21 December is about 16:39 EST.
+        self.assertAlmostEqual(hours_to_sunset("2026-12-21T21:39:00Z", *place), 0.0, delta=0.1)
+        self.assertAlmostEqual(hours_to_sunset("2026-12-22T01:39:00Z", *place), -4.0, delta=0.1)
+        self.assertGreater(hours_to_sunset("2026-12-22T12:30:00Z", *place), 9.0)  # morning
+
+        def darkening(end):
+            data = fixture()
+            data["Timestamp"] += pd.Timestamp(end) - data["Timestamp"].iloc[-1]
+            data["Camera_Lux_Recent_Smoothed"] = np.geomspace(100000.0, 1000.0, len(data))
+            return data
+
+        for coordinates, end, storm_scored, rain_scored in (
+            (place, "2026-12-21T17:30:00Z", True, True),    # 4.1 h before sunset
+            (place, "2026-12-21T19:09:00Z", True, False),   # 2.5 h
+            (place, "2026-12-21T20:39:00Z", False, False),  # 1 h
+            (place, "2026-12-21T21:59:00Z", False, False),  # after sunset
+            (None, "2026-12-21T20:39:00Z", True, True),     # no coordinates: as before
+        ):
+            with self.subTest(end=end, coordinates=coordinates), mock.patch("daylight._coordinates", return_value=coordinates):
+                storm, rain = calculate_storm_outlook(darkening(end)), calculate_rain_evidence(darkening(end))
+                self.assertEqual(storm["components"]["light"] > 0, storm_scored)
+                self.assertEqual(rain["components"]["light"] > 0, rain_scored)
+                self.assertIsNotNone(storm["metrics"]["daylight_lux_ratio"])
+                self.assertIsNotNone(rain["metrics"]["light_3h_ratio"])
+                self.assertEqual(any("lux fell" in text for text in storm["evidence"]), storm_scored)
+
+    def test_missing_sensors_are_not_reported_as_quiet_weather(self):
+        no_pressure = fixture(humidity_rise=1)
+        no_pressure["Secondary_Pressure_hPa_Smoothed"] = np.nan
+        outlook = calculate_storm_outlook(no_pressure)
+        self.assertEqual(outlook["level"], "normal")
+        self.assertIn("Pressure not available", outlook["evidence"][0])
+        nothing = no_pressure.copy()
+        nothing[["Ambient_Humidity_percent_Smoothed", "Ambient_Temperature_C_Smoothed"]] = np.nan
+        self.assertEqual(calculate_storm_outlook(nothing)["level"], "unknown")
+        rain = calculate_rain_stream(nothing)
+        self.assertEqual((rain["level"], rain["approach_level"]), ("unknown", "unknown"))
+
     def test_history_accepts_old_space_and_new_iso_timestamp_formats(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "history.csv"
@@ -91,6 +133,58 @@ class StormWarningTests(unittest.TestCase):
             self.assertEqual(summary["status"], "active")
             self.assertEqual(summary["active"][0]["event"], "Severe Thunderstorm Warning")
 
+    @staticmethod
+    def _watch(identifier, sent, **properties):
+        return {"id": identifier, "properties": {
+            "id": identifier, "event": "Tornado Watch", "status": "Actual", "messageType": "Alert",
+            "sent": sent, "effective": sent, "onset": sent, "ends": "2026-12-07T10:00:00Z",
+            "expires": "2026-12-07T10:00:00Z", "headline": "Tornado Watch issued", **properties,
+        }}
+
+    def test_cancelled_replaced_and_test_alerts_are_not_active(self):
+        watch = self._watch("a", "2026-12-07T03:09:00Z")
+        cancel = self._watch("b", "2026-12-07T06:26:00Z", messageType="Cancel", expires="2026-12-07T06:41:27Z",
+                             headline="The Tornado Watch has been cancelled.", references=[{"identifier": "a"}])
+        update = self._watch("c", "2026-12-07T04:00:00Z", messageType="Update", references=[{"identifier": "a"}])
+        drill = self._watch("d", "2026-12-07T03:09:00Z", status="Test")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "alerts.csv"
+            active = lambda at: [item["id"] for item in current_alert_summary(
+                update_alert_history([], path, at), at)["active"]]
+            update_alert_history([watch, drill], path)
+            self.assertEqual(active("2026-12-07T03:30:00Z"), ["a"])
+            update_alert_history([update], path)
+            self.assertEqual(active("2026-12-07T04:30:00Z"), ["c"])
+            path.unlink()
+            history = update_alert_history([watch, cancel], path)
+            self.assertEqual(len(history), 2)  # the archive keeps both
+            self.assertEqual(active("2026-12-07T07:00:00Z"), [])
+
+    def test_failed_request_reveals_no_coordinates_and_is_not_reported_as_clear(self):
+        import json
+        import subprocess
+        from unittest import mock
+        from storm_alerts import refresh_official_alerts
+        failures = (
+            subprocess.CalledProcessError(22, ["curl", "https://example/alerts?point=12.34567,-76.54321"]),
+            subprocess.TimeoutExpired(["curl", "https://example/alerts?point=12.34567,-76.54321"], 25),
+        )
+        for failure in failures:
+            for age, status in ((10, "clear"), (120, "unavailable")):
+                with self.subTest(failure=type(failure).__name__, age=age), tempfile.TemporaryDirectory() as directory:
+                    base = Path(directory)
+                    (base / "config").mkdir()
+                    (base / "config" / "storm_alerts.json").write_text(
+                        '{"latitude": 12.34567, "longitude": -76.54321}', encoding="utf-8")
+                    refreshed = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=age)
+                    status_file = base / "official_storm_alerts.json"
+                    status_file.write_text(json.dumps({"refreshed_at": refreshed.isoformat()}), encoding="utf-8")
+                    with mock.patch("storm_alerts.subprocess.run", side_effect=failure):
+                        _, summary = refresh_official_alerts(base)
+                    self.assertEqual(summary["status"], status)
+                    self.assertTrue(summary["error"])
+                    self.assertNotIn("12.34567", status_file.read_text(encoding="utf-8"))
+
     def test_coordinate_config_is_private_and_validated(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config"
@@ -99,6 +193,13 @@ class StormWarningTests(unittest.TestCase):
                 '{"latitude": 40.0123456, "longitude": -75.0123456}', encoding="utf-8"
             )
             self.assertEqual(load_station_coordinates(directory), (40.0123456, -75.0123456))
+
+    def test_learned_probability_needs_validated_skill(self):
+        from storm_model import has_validated_skill
+        self.assertFalse(has_validated_skill({}))
+        self.assertFalse(has_validated_skill({"validation": None}))
+        self.assertFalse(has_validated_skill({"validation": {"roc_auc": .68, "precision": 0.0, "recall": 0.0}}))
+        self.assertTrue(has_validated_skill({"validation": {"roc_auc": .8, "precision": .2, "recall": .5}}))
 
     def test_random_forest_labels_only_confirmed_warning_intervals(self):
         history = pd.DataFrame({
@@ -123,6 +224,26 @@ class StormWarningTests(unittest.TestCase):
         model, report = train_random_forest(history, alerts)
         self.assertIsNotNone(model)
         self.assertEqual(report["status"], "trained")
+
+    def test_rain_history_keeps_growing_and_fills_a_gap(self):
+        from rain_detection import _update_history
+        first = fixture(humidity_rise=8)
+        later = fixture(humidity_rise=8)
+        later["Timestamp"] += pd.Timedelta(minutes=5)
+        after_gap = fixture(humidity_rise=8)
+        after_gap["Timestamp"] += pd.Timedelta(days=2)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rain.csv"
+            before = _update_history(first, calculate_rain_stream(first), path)
+            # The file now holds space-separated times; the new row has an ISO "T" time.
+            grown = _update_history(later, calculate_rain_stream(later), path)
+            self.assertEqual(len(grown), len(before) + 1)
+            self.assertEqual(grown["Timestamp"].max(), later["Timestamp"].max())
+            filled = _update_history(after_gap, calculate_rain_stream(after_gap), path)
+            self.assertGreater(len(filled), len(grown) + 5)
+            self.assertEqual(filled["Timestamp"].max(), after_gap["Timestamp"].max())
+            self.assertFalse(filled["Timestamp"].duplicated().any())
+            self.assertEqual(len(pd.read_csv(path)), len(filled))
 
     def test_rain_evidence_is_independent_and_responds_to_cooling_humidification(self):
         data = fixture(humidity_rise=18, temperature_change=-4)

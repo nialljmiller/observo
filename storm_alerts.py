@@ -21,7 +21,10 @@ ALERT_COLUMNS = [
     "Alert_ID", "Source", "Event", "Category", "Severity", "Certainty", "Urgency",
     "Sent", "Effective", "Onset", "Ends", "Expires", "Status", "Headline",
     "Description", "Instruction", "Sender", "Retrieved_At",
+    "Message_Type", "References",
 ]
+# After this long without a successful fetch, "no alert" is not known any more.
+MAX_STATUS_AGE = pd.Timedelta(minutes=30)
 STORM_EVENTS = {
     "Tornado Warning": "tornado_warning",
     "Tornado Watch": "tornado_watch",
@@ -71,8 +74,8 @@ def fetch_nws_alerts(latitude: float, longitude: float, timeout: int = 20) -> li
 def _alert_row(feature: dict, retrieved_at: pd.Timestamp) -> dict | None:
     properties = feature.get("properties") or {}
     event = properties.get("event")
-    if event not in STORM_EVENTS:
-        return None
+    if event not in STORM_EVENTS or properties.get("status") not in (None, "Actual"):
+        return None  # other statuses are Test, Exercise, System and Draft
     return {
         "Alert_ID": properties.get("id") or feature.get("id"),
         "Source": "NWS API",
@@ -92,7 +95,39 @@ def _alert_row(feature: dict, retrieved_at: pd.Timestamp) -> dict | None:
         "Instruction": properties.get("instruction"),
         "Sender": properties.get("senderName"),
         "Retrieved_At": retrieved_at.isoformat(),
+        "Message_Type": properties.get("messageType"),
+        "References": " ".join(
+            str(item["identifier"]) for item in properties.get("references") or [] if item.get("identifier")
+        ) or None,
     }
+
+
+def withdrawn_alerts(frame: pd.DataFrame) -> pd.Series:
+    """Cancel messages, and the alerts that a Cancel or Update message replaces.
+
+    A Cancel message repeats the event name and the original end time, so
+    without this a cancelled watch stayed "active" until its original end.
+    Rows archived before Message_Type existed are recognised by headline."""
+    if frame.empty:
+        return pd.Series(False, index=frame.index)
+    kind = frame["Message_Type"] if "Message_Type" in frame else pd.Series(None, index=frame.index, dtype=object)
+    headline = frame["Headline"] if "Headline" in frame else pd.Series(None, index=frame.index, dtype=object)
+    cancels = (kind == "Cancel") | headline.astype(str).str.contains(r"has been (?:cancelled|replaced)", regex=True)
+    replaced = set()
+    if "References" in frame:
+        for value in frame.loc[cancels | (kind == "Update"), "References"].dropna():
+            replaced.update(str(value).split())
+    return cancels | frame["Alert_ID"].isin(replaced)
+
+
+def _error_text(exc: Exception) -> str:
+    """Failure reason for the public status file. str() of a subprocess error
+    holds the whole command line, including the station coordinates."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"National Weather Service request failed (curl exit code {exc.returncode})"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "National Weather Service request timed out"
+    return f"National Weather Service update failed ({type(exc).__name__})"
 
 
 def read_alert_history(path: str | Path) -> pd.DataFrame:
@@ -103,6 +138,17 @@ def read_alert_history(path: str | Path) -> pd.DataFrame:
     for column in ("Sent", "Effective", "Onset", "Ends", "Expires", "Retrieved_At"):
         frame[column] = pd.to_datetime(frame[column], errors="coerce", utc=True)
     return frame
+
+
+def _sync(path) -> None:
+    """Force a finished file to disk before it replaces the good copy. Without
+    this a power cut or disk fault can leave an empty file under the final name,
+    and an empty history stops these products until someone repairs it."""
+    descriptor = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def update_alert_history(features: list[dict], path: str | Path, now=None) -> pd.DataFrame:
@@ -121,6 +167,7 @@ def update_alert_history(features: list[dict], path: str | Path, now=None) -> pd
         combined = combined.sort_values("Sent", na_position="last")
     temporary = path.with_suffix(path.suffix + ".tmp")
     combined.to_csv(temporary, index=False)
+    _sync(temporary)
     os.replace(temporary, path)
     return combined
 
@@ -188,7 +235,7 @@ def current_alert_summary(history: pd.DataFrame, now=None) -> dict:
     now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
     frame = history.copy()
     if not frame.empty:
-        frame = frame[frame["Category"].isin(TRACKED_CATEGORIES)]
+        frame = frame[frame["Category"].isin(TRACKED_CATEGORIES) & ~withdrawn_alerts(frame)]
     if frame.empty:
         active = frame
     else:
@@ -232,8 +279,10 @@ def refresh_official_alerts(base_dir: str | Path, minimum_age_minutes: int = 5) 
             history = update_alert_history(fetch_nws_alerts(*coordinates), archive, now)
             refreshed_at = now
         except Exception as exc:  # alert service must never stop station processing
-            error = f"{type(exc).__name__}: {exc}"
+            error = _error_text(exc)
     summary = current_alert_summary(history, now)
+    if summary["status"] == "clear" and (pd.isna(refreshed_at) or now - refreshed_at > MAX_STATUS_AGE):
+        summary["status"] = "unavailable"  # the pages show "Official alert status unavailable"
     summary.update({
         "source": "National Weather Service", "checked_at": now.isoformat(),
         "refreshed_at": None if pd.isna(refreshed_at) else refreshed_at.isoformat(),

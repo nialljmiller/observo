@@ -8,7 +8,7 @@
   <style>
     .gallery {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
       gap: 15px;
       max-width: 1600px;
       margin: auto;
@@ -21,12 +21,14 @@
       cursor: pointer;
       border-radius: 5px;
       transition: transform 0.2s;
-      transform: rotate(180deg);
     }
 
     .gallery img:hover {
-      transform: scale(1.05) rotate(180deg);
+      transform: scale(1.05);
     }
+
+    .gallery img.upside-down, #lightbox img.upside-down { transform: rotate(180deg); }
+    .gallery img.upside-down:hover { transform: scale(1.05) rotate(180deg); }
 
     .filename {
       font-size: 18px;
@@ -49,12 +51,13 @@
       max-width: 90%;
       max-height: 90%;
       border-radius: 5px;
-      transform: rotate(180deg);
     }
   </style>
 </head>
 <body>
   <h1>Weather Station Image Gallery</h1>
+  <p><a href="Weather.html">&#8592; Back to the weather station</a> &middot; Times are Eastern (station local time).</p>
+  <p id="status" role="status">Loading images&hellip;</p>
   <div class="gallery" id="gallery"></div>
 <div id="pagination"></div>
 
@@ -65,69 +68,44 @@
 <script>
   const imageDir = "images";
   let currentPage = 1;
-  const imagesPerPage = 50;
-  let allImages = [];
+  const imagesPerPage = 12;  // must match image_list.php; each image is 2-4 MB
+  let totalImages = 0;
 
-  function convertUTCToMountain(utcString) {
-    let parts = utcString.split("_");
-    if (parts.length !== 2) return utcString;
+  // The camera has been mounted the right way up since 10 August 2026.
+  const UPSIDE_DOWN_BEFORE = "20260810";
 
-    let datePart = parts[0];
-    let timePart = parts[1];
-
-    let year = parseInt(datePart.slice(0, 4));
-    let month = parseInt(datePart.slice(4, 6));
-    let day = parseInt(datePart.slice(6, 8));
-    let hour = parseInt(timePart.slice(0, 2));
-    let minute = parseInt(timePart.slice(2, 4));
-    let second = parseInt(timePart.slice(4, 6));
-
-    let utcDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-
-    const dtf = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Denver",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false
-    });
-
-    let partsArr = dtf.formatToParts(utcDate);
-    let formatted = {};
-    partsArr.forEach(({ type, value }) => {
-      formatted[type] = value;
-    });
-
-    return `${formatted.year}-${formatted.month}-${formatted.day} ${formatted.hour}:${formatted.minute}:${formatted.second}`;
+  // File names are UTC: YYYYMMDD_HHMMSS.
+  function localTime(name) {
+    const p = name.match(/^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)$/);
+    if (!p) return name;
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York", dateStyle: "medium", timeStyle: "long"
+    }).format(new Date(Date.UTC(p[1], p[2] - 1, p[3], p[4], p[5], p[6])));
   }
 
   function formatFilename(file) {
     let base = file.replace(".jpg", "");
-    return convertUTCToMountain(base);
+    return localTime(base);
   }
 
   async function loadImages() {
-    let response = await fetch(imageDir);
-    if (!response.ok) return console.error("Failed to load image directory");
-
-    let images = await response.text();
-    let imageFiles = images.match(/\d{8}_\d{6}\.jpg/g);
-    if (!imageFiles) return;
-
-    allImages = [...new Set(imageFiles)].reverse(); // Remove duplicates and reverse order
-    renderPage(currentPage);
+    const status = document.getElementById("status");
+    try {
+      const response = await fetch(`image_list.php?page=${currentPage}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const list = await response.json();
+      totalImages = list.total;
+      status.textContent = totalImages ? "" : "No images are available.";
+      renderPage(list.images);
+    } catch (error) {
+      status.textContent = "The image list is temporarily unavailable.";
+      console.error("Could not load the image list:", error);
+    }
   }
 
-  function renderPage(page) {
+  function renderPage(imagesToShow) {
     let gallery = document.getElementById("gallery");
     gallery.innerHTML = "";
-
-    let start = (page - 1) * imagesPerPage;
-    let end = start + imagesPerPage;
-    let imagesToShow = allImages.slice(start, end);
 
     imagesToShow.forEach(file => {
       let container = document.createElement("div");
@@ -135,10 +113,12 @@
 
       let img = document.createElement("img");
       img.src = `${imageDir}/${file}`;
-      img.alt = file;
+      img.alt = `Camera image, ${formatFilename(file)}`;
+      const upsideDown = file < UPSIDE_DOWN_BEFORE;
+      img.classList.toggle("upside-down", upsideDown);
       img.loading = "lazy";
       img.decoding = "async";
-      img.onclick = () => openLightbox(img.src);
+      img.onclick = () => openLightbox(img.src, upsideDown);
 
       let caption = document.createElement("div");
       caption.classList.add("filename");
@@ -156,7 +136,7 @@
     let pagination = document.getElementById("pagination");
     pagination.innerHTML = "";
 
-    let totalPages = Math.ceil(allImages.length / imagesPerPage);
+    let totalPages = Math.ceil(totalImages / imagesPerPage);
 
     if (currentPage > 1) {
       let prevButton = document.createElement("button");
@@ -178,13 +158,16 @@
   }
 
   function changePage(newPage) {
-    if (newPage < 1 || newPage > Math.ceil(allImages.length / imagesPerPage)) return;
+    if (newPage < 1 || newPage > Math.ceil(totalImages / imagesPerPage)) return;
     currentPage = newPage;
-    renderPage(currentPage);
+    loadImages();
+    window.scrollTo({ top: 0 });
   }
 
-  function openLightbox(src) {
-    document.getElementById("lightbox-img").src = src;
+  function openLightbox(src, upsideDown) {
+    const image = document.getElementById("lightbox-img");
+    image.src = src;
+    image.classList.toggle("upside-down", upsideDown);
     document.getElementById("lightbox").style.display = "flex";
   }
 

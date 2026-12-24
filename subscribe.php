@@ -9,7 +9,7 @@ $message = '';
 $success = false;
 
 // Process form submission
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
+if ($_SERVER["REQUEST_METHOD"] == "POST" && is_string($_POST['email'] ?? null)) {
     $email = strtolower(trim($_POST['email']));
     
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -17,6 +17,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
     } else {
         // Store in the specified directory
         $subscribers_file = '/media/data4/JBOD_remainder/.weather_station_private/subscribers.txt';
+        $max_subscribers = 100;  // limits mail sent from the station's account if the form is abused
         $handle = @fopen($subscribers_file, 'c+');
 
         if ($handle && flock($handle, LOCK_EX)) {
@@ -27,17 +28,23 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
                 preg_split('/\R/', $contents ?: '')
             )));
 
-            if (!in_array($email, $current_emails, true)) {
+            // The same reply for new and existing addresses, so that the form does
+            // not reveal who is subscribed.
+            $done = "Subscribed. You will receive the daily weather summary by email.";
+            if (in_array($email, $current_emails, true)) {
+                $message = $done;
+                $success = true;
+            } elseif (count($current_emails) >= $max_subscribers) {
+                $message = "Subscriptions are closed at the moment.";
+            } else {
                 fseek($handle, 0, SEEK_END);
-                $written = fwrite($handle, $email . PHP_EOL);
+                $separator = ($contents === '' || str_ends_with($contents, "\n")) ? '' : PHP_EOL;
+                $written = fwrite($handle, $separator . $email . PHP_EOL);
                 fflush($handle);
                 if ($written !== false) {
-                    $message = "Subscribed. You will receive the daily weather summary by email.";
+                    $message = $done;
                     $success = true;
                 }
-            } else {
-                $message = "This address is already subscribed.";
-                $success = true;
             }
             flock($handle, LOCK_UN);
             fclose($handle);
@@ -53,8 +60,10 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
 }
 ?>
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Subscribe to the Daily Weather Summary</title>
     <style>
         body {

@@ -229,7 +229,7 @@ fetch(liveMetricsUrl, {cache: 'no-store'}).then(response => {
     return response.json();
 }).then(metrics => {
     if (!metrics.verified_forecasts) throw new Error('Collecting the first completed forecasts.');
-    document.getElementById('live-status').textContent = `${metrics.verified_forecasts} forecast rows verified through ${new Date(metrics.latest_target).toLocaleString()}`;
+    document.getElementById('live-status').textContent = `${metrics.verified_forecasts} forecast rows verified through ${new Date(metrics.latest_target).toLocaleString('en-US', {timeZone: 'America/New_York', timeZoneName: 'short'})}`;
     const models = metrics.scopes?.['7_days']?.models || {};
     const tbody = document.getElementById('live-models');
     const leaderboard = Object.entries(models).map(([name, values]) => {

@@ -43,3 +43,7 @@ processed_images.json
 /.env.*
 /*.pem
 /*.key
+
+# Forecast scoring cache (rebuilt automatically)
+/.*.cache.npz
+/.*.cache.rows
