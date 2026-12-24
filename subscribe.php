@@ -13,7 +13,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
     $email = strtolower(trim($_POST['email']));
     
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-        $message = "Invalid email format";
+        $message = "That is not a valid email address.";
     } else {
         // Store in the specified directory
         $subscribers_file = '/media/data4/JBOD_remainder/.weather_station_private/subscribers.txt';
@@ -32,11 +32,11 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
                 $written = fwrite($handle, $email . PHP_EOL);
                 fflush($handle);
                 if ($written !== false) {
-                    $message = "Subscribed successfully! You'll receive weather updates.";
+                    $message = "Subscribed. You will receive the daily weather summary by email.";
                     $success = true;
                 }
             } else {
-                $message = "You're already subscribed!";
+                $message = "This address is already subscribed.";
                 $success = true;
             }
             flock($handle, LOCK_UN);
@@ -55,7 +55,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Subscribe to Network Alerts</title>
+    <title>Subscribe to the Daily Weather Summary</title>
     <style>
         body {
             font-family: Arial, sans-serif;
@@ -111,7 +111,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['email'])) {
 </head>
 <body>
     <div class="form-container">
-        <h2>Subscribe to Network Alerts</h2>
+        <h2>Subscribe to the Daily Weather Summary</h2>
         
         <?php if (!empty($message)): ?>
             <p class="<?php echo $success ? 'success' : 'error'; ?>">

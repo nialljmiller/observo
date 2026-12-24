@@ -749,24 +749,24 @@
 
     <div class="section-bar" id="thermodynamics">&#9670; Weather State Space</div>
     <div class="info-card">
-        <p>Temperature, relative humidity, and pressure measured together over the last 30 days. Color runs from older to newer readings; the red star is the latest.</p>
+        <p>Temperature, relative humidity and pressure measured together over the last 30 days. The colour runs from older to newer readings, and the amber star marks the latest.</p>
         <video controls muted loop playsinline preload="none" style="display:block;width:100%;height:auto;border:1px solid #4a7a3a;" aria-label="Rotating three-dimensional plot of weather-station temperature, relative humidity, and pressure over the latest 30 days"><source src="/weather/thermodynamic_state_space.webm" type="video/webm">Your browser does not support WebM video.</video>
-        <p>This is a view of covariance in the local weather, not an ideal-gas-law fit. <em>PV = nRT</em> reduces to <em>P ∝ T</em> only when the amount and volume of gas are fixed; the open atmosphere satisfies neither condition.</p>
+        <p>This shows how the local weather quantities covary; it is not an ideal-gas-law fit. <em>PV = nRT</em> reduces to <em>P ∝ T</em> only when the amount and volume of gas are fixed, and the open atmosphere satisfies neither condition.</p>
     </div>
 
     <!-- ABOUT THE SETUP -->
     <div class="section-bar" id="setup">&#9670; About This Setup</div>
     <div class="info-card">
-        <p>A Raspberry Pi records local conditions with independently monitored sensors. Missing hardware produces gaps in its own trace without stopping the other measurements:</p>
+        <p>A Raspberry Pi records local conditions with independently monitored sensors. Missing hardware leaves a gap in its own trace without stopping the other measurements:</p>
         <ul>
-            <li><strong>Auto-discovered DHT22 / AM2302 sensors</strong> &mdash; Two are currently installed. Individual traces are identified by BCM GPIO, while the headline reading uses their ensemble median.</li>
-            <li><strong>BME280 (I²C 0x77)</strong> &mdash; Measures temperature, relative humidity, and barometric pressure. The displayed altitude is derived from pressure using the configured sea-level reference; it is not directly measured.</li>
-            <li><strong>Historical compatibility</strong> &mdash; Earlier BME680 measurements remain preserved in the downloadable station history.</li>
-            <li><strong>Camera (Sony IMX477, 4056&times;3040)</strong> &mdash; Replaced the OV5647 on 15 September 2026. Camera-derived lux spans separate hardware/calibration eras across that boundary.</li>
+            <li><strong>Auto-discovered DHT22 / AM2302 sensors</strong> &mdash; Two are installed at present. Each trace is labelled by its BCM GPIO pin, and the headline reading is the median of the sensors.</li>
+            <li><strong>BME280 (I²C 0x77)</strong> &mdash; Measures temperature, relative humidity and barometric pressure. The displayed altitude is derived from the pressure and the configured sea-level reference; it is not measured directly.</li>
+            <li><strong>Historical compatibility</strong> &mdash; Earlier BME680 measurements are kept in the downloadable station history.</li>
+            <li><strong>Camera (Sony IMX477, 4056&times;3040)</strong> &mdash; Replaced the OV5647 on 15 September 2026. The camera-derived lux therefore spans two hardware and calibration eras, either side of that date.</li>
         </ul>
 
         <table class="spec-table">
-            <tr><td>Direct measurements</td><td>Temperature and humidity from each available DHT22; temperature, humidity, and pressure from the BME280</td></tr>
+            <tr><td>Direct measurements</td><td>Temperature and humidity from each available DHT22; temperature, humidity and pressure from the BME280</td></tr>
             <tr><td>Derived measurement</td><td>BME280 altitude from pressure and a 1013.25 hPa sea-level reference</td></tr>
             <tr><td>Weather data block</td><td>Every 30 seconds</td></tr>
             <tr><td>Data sent to server</td><td>Every 5 minutes</td></tr>
@@ -788,7 +788,7 @@
     <!-- SUBSCRIBE -->
     <div class="section-bar" id="subscribe">&#9670; Subscribe</div>
     <div class="subscribe-block">
-        <h3>Subscribe to weather updates</h3>
+        <h3>Subscribe to the daily weather summary</h3>
         <form action="subscribe.php" method="post">
             <input type="email" name="email" required placeholder="Your email address">
             <button type="submit">Subscribe</button>
@@ -800,7 +800,7 @@
     <div class="plots-section">
         <p class="plot-hint">Experimental five-minute forecasts are retrained every six hours.</p>
         <figure class="plot-card featured"><a href="training.html"><img loading="lazy" decoding="async" src="/weather/forecast_loss_plot.png" alt="Open forecast training details: TCN training and validation loss by epoch"></a><figcaption><a href="training.html">TCN Training &amp; Validation Loss — Open Details</a></figcaption></figure>
-        <p class="plot-hint"><a href="training.html">Open all forecast plots, model leaderboard, descriptions, and validation metrics &#8594;</a></p>
+        <p class="plot-hint"><a href="training.html">Open all forecast plots, the model leaderboard, model descriptions and validation metrics &#8594;</a></p>
     </div>
 
     <!-- RASPBERRY PI HEALTH -->

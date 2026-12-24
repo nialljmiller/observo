@@ -64,6 +64,23 @@ MIN_INPUT_AGE_S = 2.0
 # measurements.
 REJECT_UNEXPECTED_COLUMNS = True
 
+# An upload read while SCP is overwriting it can contain a spliced row whose
+# timestamp is still valid but has a corrupted date (for example a real
+# 2026-11-12T07:31:26 row stored as 2026-12-01T07:31:26).  Rows dated more than
+# this far ahead of the server's UTC clock are dropped individually and the rest
+# of the batch is ingested.  The whole batch is deliberately not rejected: the
+# Pi keeps re-uploading its rolling window and a future-dated row never ages
+# out of it, so a batch-level rejection would block ingestion indefinitely.
+MAX_FUTURE_SKEW = pd.Timedelta(minutes=10)
+
+# The same splicing also produced rows with valid but impossibly early dates
+# (years 0001, 0201, 2009, 2014, ...); every one found on 2026-11-20 was a copy
+# of a real row also present in the upload.  The archive begins on 2026-08-09
+# (Pi health) / 2026-08-13 (weather), and the Pi only re-uploads its recent
+# window, so a row dated before this can only be corruption.  Such rows are
+# dropped individually, like future-dated rows.
+MIN_VALID_TIMESTAMP = pd.Timestamp("2026-08-09T00:00:00Z")
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -291,6 +308,72 @@ def parse_canonical_csv(
     return frame
 
 
+def _server_utc_now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC")
+
+
+def drop_future_rows(frame: pd.DataFrame, source_name: str) -> pd.DataFrame:
+    """Drop rows dated more than ``MAX_FUTURE_SKEW`` ahead of server UTC time.
+
+    ``frame`` must come from ``parse_canonical_csv``/``parse_weather_csv``, so
+    its Timestamp column holds canonical UTC text.
+    """
+    if frame.empty:
+        return frame
+
+    now = _server_utc_now()
+    timestamps = pd.to_datetime(
+        frame["Timestamp"], format="%Y-%m-%dT%H:%M:%S.%fZ", utc=True
+    )
+    future = timestamps > now + MAX_FUTURE_SKEW
+    if not future.any():
+        return frame
+
+    examples = frame.loc[future, "Timestamp"].head(5).tolist()
+    kept = frame.loc[~future].reset_index(drop=True)
+    LOG.warning(
+        "%s: dropping %d row(s) with Timestamp more than %s ahead of server "
+        "UTC time %s; ingesting the remaining %d row(s); examples=%s",
+        source_name,
+        int(future.sum()),
+        MAX_FUTURE_SKEW,
+        now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        len(kept),
+        examples,
+    )
+    return kept
+
+
+def drop_early_rows(frame: pd.DataFrame, source_name: str) -> pd.DataFrame:
+    """Drop rows dated before ``MIN_VALID_TIMESTAMP`` (splice corruption).
+
+    ``frame`` must come from ``parse_canonical_csv``/``parse_weather_csv``, so
+    its Timestamp column holds canonical UTC text.
+    """
+    if frame.empty:
+        return frame
+
+    timestamps = pd.to_datetime(
+        frame["Timestamp"], format="%Y-%m-%dT%H:%M:%S.%fZ", utc=True
+    )
+    early = timestamps < MIN_VALID_TIMESTAMP
+    if not early.any():
+        return frame
+
+    examples = frame.loc[early, "Timestamp"].head(5).tolist()
+    kept = frame.loc[~early].reset_index(drop=True)
+    LOG.warning(
+        "%s: dropping %d row(s) dated before %s, when this archive begins; "
+        "ingesting the remaining %d row(s); examples=%s",
+        source_name,
+        int(early.sum()),
+        MIN_VALID_TIMESTAMP.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        len(kept),
+        examples,
+    )
+    return kept
+
+
 def parse_weather_csv(payload: bytes, source_name: str) -> pd.DataFrame:
     """Parse the fixed aggregate schema plus zero or more DHT detail groups."""
     try:
@@ -466,6 +549,15 @@ def ingest_one(
         # can be inspected/recovered and a later good upload can replace it.
         LOG.error("Rejecting %s without modifying it: %s", source_name, exc)
         return 0
+
+    if not frame.empty:
+        frame = drop_future_rows(frame, source_name)
+        frame = drop_early_rows(frame, source_name)
+        if frame.empty:
+            # Every row was out of range and the drop is already logged.  Leave
+            # the master untouched (a header-only upload still takes the
+            # unchanged path below).
+            return 0
 
     if master_path == WEATHER_MASTER_FILE:
         frame = repair_combined_sensor_values(frame)

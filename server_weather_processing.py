@@ -16,6 +16,7 @@ import csv
 import glob
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -39,7 +40,9 @@ from plot_theme import (
 
 apply_weather_plot_theme()
 
-from weather_forcast import InsufficientForecastData, WeatherForecaster, pick_device
+from weather_forcast import (
+    BASELINE_MODELS, ImplausibleForecast, InsufficientForecastData, WeatherForecaster, pick_device,
+)
 from forecast_verification import (
     archive_candidate_forecasts,
     generate_verification_products,
@@ -105,6 +108,20 @@ TIME_SPANS = {
 }
 
 THERMODYNAMIC_VIDEO_MAX_AGE = timedelta(hours=6)
+
+# Every candidate is issued and archived on every run, in this order.
+FORECAST_MODELS = ("persistence", "seasonal", "ridge", "tree", "tcn")
+# A model is preferred over persistence only while its live 7-day combined
+# skill (MAE relative to persistence) is below this.
+LIVE_SKILL_LIMIT = 0.98
+# Temporary pin (approved by Nill on 2026-11-24). The tcn/ridge rows issued
+# 2026-11-18 14:55 - 2026-11-22 03:00 UTC are being removed from the ledgers;
+# until 7 days of forecasts from the fixed code (first issued 2026-11-22 03:00
+# UTC) have been verified, the 7-day ranking would rest on pre-failure rows
+# only. Until then "tree" is published regardless of the ranking; afterwards
+# the live selection applies again without any change here.
+PINNED_FORECAST_MODEL = "tree"
+PINNED_FORECAST_MODEL_UNTIL = datetime(2026, 11, 29, 3, 0, tzinfo=timezone.utc)
 
 
 def _stream_webm_frames(frames, output_path: str, size: tuple[int, int], fps: float) -> int:
@@ -1540,22 +1557,30 @@ def plot_pi_system_stats(csv_file=None, output_image=None):
     os.replace(tmp, output_image)
 
 
-def prepare_forecast(master_file: str) -> pd.DataFrame:
-    """Train/load v4 and return direct five-minute forecasts through +5h."""
-    columns = [
-        "Issued_At", "Timestamp", "Horizon_Minutes", "Horizon_Hours", "Predicted_Temperature_C",
-        "Temperature_Lower_C", "Temperature_Upper_C", "Predicted_Humidity_percent",
-        "Humidity_Lower_percent", "Humidity_Upper_percent", "Model", "Validation_Score",
-    ]
-    empty = pd.DataFrame(columns=columns)
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _load_or_train_forecaster(master_file: str):
+    """(forecaster, models_ready).
+
+    models_ready is False when the model could neither be loaded nor trained;
+    the forecaster can then issue only the baselines. When even the full
+    forecaster cannot be built, a baselines-only one (no training dataset) is
+    tried; (None, False) when that fails too.
+    """
     try:
         forecaster = WeatherForecaster(master_file=master_file, device=pick_device())
-    except InsufficientForecastData as exc:
-        logging.info("Forecast unavailable: %s", exc)
-        return empty
     except Exception as exc:
-        logging.warning("Forecast initialization failed: %s", exc)
-        return empty
+        if isinstance(exc, InsufficientForecastData):
+            logging.info("Forecast unavailable: %s", exc)
+        else:
+            logging.warning("Forecast initialization failed: %s", exc)
+        try:
+            return WeatherForecaster(master_file=master_file, baselines_only=True), False
+        except Exception as baseline_exc:
+            logging.warning("No baseline forecast possible either: %s", baseline_exc)
+            return None, False
 
     need_train = not os.path.exists(MODEL_FILE)
     if os.path.exists(MODEL_FILE):
@@ -1584,42 +1609,202 @@ def prepare_forecast(master_file: str) -> pd.DataFrame:
             )
         except Exception as exc:
             logging.warning("Forecast training failed: %s", exc)
-            return empty
+            return forecaster, False
+    return forecaster, True
 
+
+def _finite(value):
+    """value as a float, or None when it is missing, not a number or not finite."""
     try:
-        # Once at least 20 complete live forecast issues have matured for each
-        # candidate, live skill can supersede the internal validation winner.
-        if os.path.exists(FORECAST_METRICS_FILE):
-            try:
-                with open(FORECAST_METRICS_FILE, encoding="utf-8") as handle:
-                    live_metrics = json.load(handle)
-                models = live_metrics.get("scopes", {}).get("7_days", {}).get("models", {})
-                eligible = {}
-                for name, values in models.items():
-                    temp_skill = values.get("temperature_skill_vs_persistence")
-                    humidity_skill = values.get("humidity_skill_vs_persistence")
-                    if values.get("count", 0) >= 1200 and temp_skill is not None and humidity_skill is not None:
-                        eligible[name] = (temp_skill + humidity_skill) / 2.0
-                if eligible:
-                    live_winner = min(eligible, key=eligible.get)
-                    forecaster.selected_model = live_winner if eligible[live_winner] < 0.98 else "persistence"
-                    logging.info(
-                        "Live verification selected %s (combined skill %.3f)",
-                        forecaster.selected_model, eligible.get(forecaster.selected_model, 1.0),
-                    )
-            except Exception as exc:
-                logging.warning("Could not apply live model selection: %s", exc)
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
-        predictions = forecaster.predict()
-        forecaster.save_predictions_to_csv(predictions, PREDICT_FILE)
-        candidates = [
-            forecaster.predict(model_name)
-            for model_name in ("persistence", "seasonal", "ridge", "tree", "tcn")
-        ]
-        training_end = forecaster.report.get("test_end")
-        added = archive_candidate_forecasts(
-            candidates, FORECAST_ARCHIVE_FILE, training_end=training_end,
+
+def _live_ranking() -> list:
+    """(model, combined skill) of the models with at least 1200 verified
+    forecasts in the last 7 days, best first. Combined skill is the mean of the
+    temperature and humidity MAE relative to persistence. A model whose entry
+    is malformed or whose skill is not a finite number has no live score."""
+    if not os.path.exists(FORECAST_METRICS_FILE):
+        return []
+    try:
+        with open(FORECAST_METRICS_FILE, encoding="utf-8") as handle:
+            live_metrics = json.load(handle)
+        models = live_metrics.get("scopes", {}).get("7_days", {}).get("models", {})
+        eligible = {}
+        for name, values in models.items():
+            if not isinstance(values, dict):
+                continue
+            count = _finite(values.get("count", 0))
+            temp_skill = _finite(values.get("temperature_skill_vs_persistence"))
+            humidity_skill = _finite(values.get("humidity_skill_vs_persistence"))
+            if count is not None and count >= 1200 and temp_skill is not None and humidity_skill is not None:
+                eligible[name] = (temp_skill + humidity_skill) / 2.0
+        return sorted(eligible.items(), key=lambda item: item[1])
+    except Exception as exc:
+        logging.warning("Could not apply live model selection: %s", exc)
+        return []
+
+
+def _seasonal_before_persistence(skills: dict, validation: dict) -> bool:
+    """Seasonal is tried before persistence unless its live combined skill, or
+    without one its validation score, is at or above LIVE_SKILL_LIMIT."""
+    score = skills["seasonal"] if "seasonal" in skills else _finite(validation.get("seasonal"))
+    return score is None or score < LIVE_SKILL_LIMIT
+
+
+def _forecast_preference(forecaster):
+    """Models in order of preference for publication, and why the first is preferred.
+
+    First: the pinned model while the pin lasts; otherwise the live 7-day
+    winner (persistence if even the winner's combined skill is not below
+    LIVE_SKILL_LIMIT) once at least 1200 forecasts per model have been
+    verified, and before that the validation winner of the last training.
+    Then the learned models whose live combined skill is below the limit, best
+    first; the learned models without a live score whose validation score is
+    below the limit (or missing), by validation score; seasonal by the same
+    rule; persistence; and last every model whose live combined skill, or
+    without one its validation score, is at or above the limit: first those
+    with a live score, then the others, each best first.
+    """
+    ranking = _live_ranking()
+    skills = dict(ranking)
+    validation = forecaster.report.get("validation_score_relative_to_persistence", {})
+    if not isinstance(validation, dict):
+        validation = {}
+    scores = {name: _finite(value) for name, value in validation.items()}
+    chosen = forecaster.selected_model
+    chosen_score = scores.get(chosen)
+    reason = "validation winner of the last training, score " + (
+        f"{chosen_score:.3f}" if chosen_score is not None else "unknown")
+    if ranking:
+        live_winner, live_skill = ranking[0]
+        chosen = live_winner if live_skill < LIVE_SKILL_LIMIT else "persistence"
+        logging.info("Live verification selected %s (combined skill %.3f)", chosen, skills.get(chosen, 1.0))
+        reason = (
+            f"live 7-day winner, combined skill {live_skill:.3f}" if chosen == live_winner
+            else f"the live 7-day winner {live_winner} has combined skill {live_skill:.3f}, "
+                 f"not below {LIVE_SKILL_LIMIT}"
         )
+    if _utc_now() < PINNED_FORECAST_MODEL_UNTIL:
+        until = PINNED_FORECAST_MODEL_UNTIL.strftime("%Y-%m-%d %H:%M UTC")
+        logging.info(
+            "Forecast model pin active until %s: %s preferred; the live selection would have chosen %s (%s)",
+            until, PINNED_FORECAST_MODEL, chosen, reason,
+        )
+        chosen, reason = PINNED_FORECAST_MODEL, f"pinned until {until}"
+    learned = [name for name in FORECAST_MODELS if name not in BASELINE_MODELS]
+    unscored = [name for name in learned + ["seasonal"] if name not in skills]
+    by_validation = lambda name: scores.get(name) if scores.get(name) is not None else float("inf")
+    order = [chosen]
+    order += [name for name, skill in ranking if name in learned and skill < LIVE_SKILL_LIMIT]
+    order += sorted((name for name in unscored if name in learned
+                     and (scores.get(name) is None or scores[name] < LIVE_SKILL_LIMIT)), key=by_validation)
+    if _seasonal_before_persistence(skills, validation):
+        order.append("seasonal")
+    order.append("persistence")
+    order += [name for name, skill in ranking
+              if name in learned + ["seasonal"] and skill >= LIVE_SKILL_LIMIT]
+    order += sorted((name for name in unscored
+                     if scores.get(name) is not None and scores[name] >= LIVE_SKILL_LIMIT), key=by_validation)
+    return list(dict.fromkeys(order)), reason
+
+
+def _complete_forecast(predictions: pd.DataFrame) -> bool:
+    values = predictions[["Predicted_Temperature_C", "Predicted_Humidity_percent"]].to_numpy(dtype=float)
+    return len(values) > 0 and bool(np.isfinite(values).all())
+
+
+def prepare_forecast(master_file: str) -> pd.DataFrame:
+    """Train/load v4 and return direct five-minute forecasts through +5h.
+
+    The published forecast (predictions.csv) is the first model in order of
+    preference (_forecast_preference) that produces a complete, plausible
+    forecast for this issue. Every model that produces a plausible forecast is
+    archived, and matured forecasts are verified on every run, also when no
+    forecast could be issued. Without a usable model only the baselines are
+    issued; they are published but not archived, because without a model
+    there are no residual intervals or validation scores to archive with them.
+    """
+    columns = [
+        "Issued_At", "Timestamp", "Horizon_Minutes", "Horizon_Hours", "Predicted_Temperature_C",
+        "Temperature_Lower_C", "Temperature_Upper_C", "Predicted_Humidity_percent",
+        "Humidity_Lower_percent", "Humidity_Upper_percent", "Model", "Validation_Score",
+    ]
+    empty = pd.DataFrame(columns=columns)
+    predictions, added = empty, 0
+    forecaster, models_ready = _load_or_train_forecaster(master_file)
+    if forecaster is not None:
+        if models_ready:
+            try:
+                order, reason = _forecast_preference(forecaster)
+            except Exception as exc:
+                order = list(dict.fromkeys([forecaster.selected_model, "persistence"]))
+                reason = "fallback order after an error"
+                logging.warning("Could not work out the forecast model order (%s); trying %s",
+                                exc, " then ".join(order))
+        else:
+            # Only the baselines can be issued; seasonal by the usual rule, persistence otherwise first.
+            try:
+                validation = forecaster.report.get("validation_score_relative_to_persistence", {})
+                seasonal_first = _seasonal_before_persistence(
+                    dict(_live_ranking()), validation if isinstance(validation, dict) else {})
+            except Exception as exc:
+                logging.warning("Could not work out the baseline order (%s); persistence first", exc)
+                seasonal_first = False
+            order = ["seasonal", "persistence"] if seasonal_first else ["persistence", "seasonal"]
+            reason = "no usable forecast model; observations only"
+        candidates = FORECAST_MODELS if models_ready else BASELINE_MODELS
+        forecasts, failed = {}, {}
+        for name in dict.fromkeys(tuple(candidates) + tuple(order)):
+            try:
+                forecasts[name] = forecaster.predict(name)
+            except Exception as exc:
+                # ImplausibleForecast messages already start with the model name.
+                failed[name] = str(exc) if isinstance(exc, ImplausibleForecast) else f"{name}: {exc}"
+        try:
+            published, skipped = None, []
+            for name in order:
+                if name not in forecasts:
+                    skipped.append(failed[name])
+                elif not _complete_forecast(forecasts[name]):
+                    skipped.append(f"{name}: forecast has missing values")
+                else:
+                    published = name
+                    break
+            if published is None:
+                logging.warning("No forecast model produced a forecast; predictions.csv not updated: %s",
+                                "; ".join(skipped))
+            else:
+                if skipped:
+                    logging.warning("Publishing the %s forecast, next in order of preference after: %s",
+                                    published, "; ".join(skipped))
+                else:
+                    logging.info("Publishing the %s forecast (%s)", published, reason)
+                forecaster.save_predictions_to_csv(forecasts[published], PREDICT_FILE)
+                predictions = forecasts[published]
+        except Exception as exc:
+            logging.warning("Forecast inference failed: %s", exc)
+        if models_ready:
+            try:
+                # An implausible or unavailable model is left out of this issue's
+                # archive rows rather than clipped, so it is neither verified nor
+                # shown on the leaderboard.
+                for name in FORECAST_MODELS:
+                    if name in failed:
+                        logging.warning("Forecast model unavailable for this issue: %s", failed[name])
+                archived = [forecasts[name] for name in FORECAST_MODELS if name in forecasts]
+                training_end = forecaster.report.get("test_end")
+                added = archive_candidate_forecasts(
+                    archived, FORECAST_ARCHIVE_FILE, training_end=training_end,
+                )
+            except Exception as exc:
+                logging.warning("Forecast archiving failed: %s", exc)
+        else:
+            logging.warning("No usable forecast model: nothing archived for this issue")
+    try:
         verified = verify_matured_forecasts(
             FORECAST_ARCHIVE_FILE, master_file, FORECAST_VERIFICATION_FILE,
         )
@@ -1631,10 +1816,9 @@ def prepare_forecast(master_file: str) -> pd.DataFrame:
         logging.info(
             "Forecast ledger updated: archived=%d newly_verified=%d", added, verified
         )
-        return predictions
     except Exception as exc:
-        logging.warning("Forecast inference failed: %s", exc)
-        return empty
+        logging.warning("Forecast verification failed: %s", exc)
+    return predictions
 
 
 def run_wildlife_detection():
@@ -1684,7 +1868,8 @@ def main():
     # Derivation is row-wise/NaN-safe. A failed sensor never stops products from
     # the remaining DHT/BME channels; BME680 gas remains historical-only.
     master_data = derive_metrics(master_data, flags)
-    generate_json_from_data(master_data, MASTER_FILE_JSON)
+    # all_data.json (a ~480 MB copy of all_data.csv) is no longer written; nothing
+    # read it, and it was rewritten on every run (removed 2026-11-19).
 
     try:
         generate_storm_warning_products(master_data, BASE_DIR, LOCAL_TZ)

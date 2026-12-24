@@ -45,7 +45,12 @@ DEFAULT_CONFIDENCE_THRESHOLD = 0.55
 # This cutoff retains the station's validated rabbit and deer examples while
 # rejecting the 1--9% guesses responsible for cat/skunk/badger/fox labels.
 MIN_SPECIES_CONFIDENCE = 0.10
-SPECIESNET_PYTHON = BASE_DIR / ".speciesnet" / "venv" / "bin" / "python"
+# The SpeciesNet environment lives on a Linux filesystem (the 2026-11-03 venv on
+# the NTFS data disk had no interpreter) and uses a uv-managed CPython 3.14 so an
+# OS Python upgrade does not break it.  Override with WEATHER_SPECIESNET_PYTHON.
+SPECIESNET_PYTHON = Path(os.environ.get(
+    "WEATHER_SPECIESNET_PYTHON", "/opt/weather-station/speciesnet-venv/bin/python"
+))
 SPECIESNET_RUNNER = BASE_DIR / "speciesnet_runner.py"
 SPECIESNET_CACHE = BASE_DIR / ".speciesnet" / "cache"
 
@@ -213,9 +218,13 @@ def speciesnet_common_name(taxonomy: str | None) -> str:
 
 
 def speciesnet_detections(prediction: dict, width: int, height: int, threshold: float) -> list[dict]:
-    """Translate SpeciesNet's normalized boxes and taxonomy to site records."""
-    species = speciesnet_common_name(prediction.get("prediction"))
-    species_confidence = float(prediction.get("prediction_score", 0) or 0)
+    """Translate SpeciesNet's normalized boxes and taxonomy to site records.
+
+    SpeciesNet 5.0.6+ attaches the ensemble result to each classified detection
+    as ``processed_classification`` ({"class", "score", "source"}).  Older
+    releases wrote one image-level ``prediction``/``prediction_score``/
+    ``prediction_source`` instead, which remains the fallback.
+    """
     result = []
     for detection in prediction.get("detections", []):
         confidence = float(detection.get("conf", 0) or 0)
@@ -228,14 +237,23 @@ def speciesnet_detections(prediction: dict, width: int, height: int, threshold: 
             round((xmin + box_width) * width),
             round((ymin + box_height) * height),
         ]
+        classification = detection.get("processed_classification") or {}
+        if classification.get("class"):
+            taxonomy = classification["class"]
+            species_confidence = classification.get("score", 0)
+            prediction_source = classification.get("source", "unknown")
+        else:
+            taxonomy = prediction.get("prediction", "")
+            species_confidence = prediction.get("prediction_score", 0)
+            prediction_source = prediction.get("prediction_source", "unknown")
         result.append({
-            "species": species,
+            "species": speciesnet_common_name(taxonomy),
             "detector_confidence": round(confidence, 5),
-            "species_confidence": round(species_confidence, 5),
+            "species_confidence": round(float(species_confidence or 0), 5),
             "box": box,
             "species_model": f"speciesnet-{prediction.get('model_version', 'unknown')}",
-            "species_prediction_source": prediction.get("prediction_source", "unknown"),
-            "species_taxonomy": prediction.get("prediction", ""),
+            "species_prediction_source": prediction_source,
+            "species_taxonomy": taxonomy or "",
         })
     return result
 

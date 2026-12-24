@@ -33,7 +33,7 @@ from sklearn.multioutput import MultiOutputRegressor
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
-from weather_schema import repair_combined_sensor_values
+from weather_schema import PLAUSIBILITY_RANGES, repair_combined_sensor_values
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
@@ -56,6 +56,48 @@ RAW_FEATURES = [
     "Secondary_Pressure_hPa", "Camera_Lux",
 ]
 
+# A point forecast outside these limits means the model has failed for this
+# issue. It is then reported as unavailable instead of being clipped into range.
+# The change limit is 10.3 C at 5 min, 14 C at 1 h and 30 C at 5 h. On this
+# station's record (2026-08-13 to 2026-11-21) the 99.9th percentile of observed
+# changes is 2.0 C over 5 min and 16.9 C over 5 h.
+TEMPERATURE_RANGE_C = PLAUSIBILITY_RANGES["Combined_Temperature_C"]
+HUMIDITY_RANGE_PERCENT = PLAUSIBILITY_RANGES["Combined_Humidity_percent"]
+HUMIDITY_TOLERANCE_PERCENT = 5.0  # small overshoots are still clipped to 0-100 %
+# Persistence and seasonal only repeat observations, so they are not guarded;
+# a corrupt observation is a data-quality problem, not a model failure.
+GUARDED_MODELS = ("ridge", "tree", "tcn")
+# They also need only the current observation (seasonal also the one 24 hours
+# earlier), not a complete 12-hour input window.
+BASELINE_MODELS = ("persistence", "seasonal")
+
+# The learned models need every five-minute row of the latest 12-hour window.
+# A station outage longer than 15-20 minutes (three empty bins; two are
+# forward-filled) used to stop them for 12 hours plus the outage plus 1 hour
+# (the 1-hour change features), e.g. 12 h 54 min after the 29.5-minute outage
+# of 2026-11-23. At inference only, runs of at most MAX_INPUT_GAP_FILL_MINUTES
+# of missing five-minute bins, counted after the two-bin forward fill, are now
+# filled by linear interpolation in time, every input alike, before the
+# features are derived. Training data, targets and the baselines are not
+# filled. With rows every 30 seconds, an outage (time between two rows) of up
+# to 64.5 minutes is always filled, 65-69.5 minutes depending on how it falls
+# on the bins, and from 70.5 minutes never; MAX_FILLED_OUTAGE_MINUTES (about
+# 60 minutes) is the figure used in log messages. Measured with the model of
+# 2026-11-24 12:10 MST on 442 hourly issues (2026-10-31 to 2026-11-24) with
+# artificial outages: a filled 60-minute outage adds 0.3 % to the tree's mean
+# temperature error and 0.2 % to its humidity error (99th percentile +0.17 C,
+# +0.7 %RH; ridge and TCN at most +0.6 %); a filled 180-minute outage adds 0.8
+# % and 0.4 % (99th percentile +0.49 C, +1.5 %RH) and turns 34 instead of 9 of
+# 3093 issues worse than persistence. Interpolating only temperature and
+# humidity (optional sensors at their typical value with availability 0) was
+# far worse for ridge: +83 % humidity error already for a 15-minute outage.
+MAX_INPUT_GAP_FILL_MINUTES = 50
+MAX_FILLED_OUTAGE_MINUTES = MAX_INPUT_GAP_FILL_MINUTES + 2 * RESAMPLE_MINUTES
+
+
+def max_temperature_change_c(minutes):
+    return 10.0 + 4.0 * np.asarray(minutes, dtype=float) / 60.0
+
 
 GPU_PAUSE_TEMP_C = 80        # the GTX 970 aims to hold 79 C under load; it throttles at 91 C
 GPU_RESUME_TEMP_C = 70       # the gap stops training flicking between paused and running
@@ -66,6 +108,35 @@ GPU_MAX_PAUSE_SECONDS = 300  # then retrain on the CPU; the watchdog stops proce
 
 class InsufficientForecastData(ValueError):
     pass
+
+
+class ImplausibleForecast(ValueError):
+    """A model's point forecast is physically implausible; do not publish or archive it."""
+
+
+def check_forecast_plausible(model_name, current_temperature, temperature, humidity):
+    temperature = np.asarray(temperature, dtype=float)
+    humidity = np.asarray(humidity, dtype=float)
+    problems = []
+    if not (np.isfinite(temperature).all() and np.isfinite(humidity).all()):
+        problems.append("non-finite value")
+    else:
+        low, high = TEMPERATURE_RANGE_C
+        if temperature.min() < low or temperature.max() > high:
+            problems.append(f"temperature {temperature.min():.1f}..{temperature.max():.1f} C outside {low:g}..{high:g} C")
+        excess = np.abs(temperature - current_temperature) - max_temperature_change_c(FORECAST_MINUTES)
+        if excess.max() > 0:
+            i = int(np.argmax(excess))
+            problems.append(
+                f"temperature change {temperature[i] - current_temperature:+.1f} C at +{FORECAST_MINUTES[i]} min "
+                f"exceeds {float(max_temperature_change_c(FORECAST_MINUTES[i])):.1f} C"
+            )
+        low, high = HUMIDITY_RANGE_PERCENT
+        tolerance = HUMIDITY_TOLERANCE_PERCENT
+        if humidity.min() < low - tolerance or humidity.max() > high + tolerance:
+            problems.append(f"humidity {humidity.min():.1f}..{humidity.max():.1f} % outside {low:g}..{high:g} %")
+    if problems:
+        raise ImplausibleForecast(f"{model_name}: " + "; ".join(problems))
 
 
 class GpuUnsafe(RuntimeError):
@@ -179,8 +250,26 @@ def _dew_point(temp, rh):
     return 243.12 * gamma / (17.62 - gamma)
 
 
-def build_feature_frame(source) -> pd.DataFrame:
-    """Create causal five-minute features from a CSV path or DataFrame."""
+def _interpolate_short_gaps(values: pd.Series, max_bins: int) -> pd.Series:
+    """Fill runs of at most max_bins missing bins that have values on both sides."""
+    missing = values.isna()
+    run = missing.ne(missing.shift()).cumsum()
+    length = missing.groupby(run).transform("size")
+    inside = (run != run.iloc[0]) & (run != run.iloc[-1])
+    fill = missing & inside & (length <= max_bins)
+    if not fill.any():
+        return values
+    return values.where(~fill, values.interpolate(method="time", limit_area="inside"))
+
+
+def build_feature_frame(source, max_gap_fill_minutes=0) -> pd.DataFrame:
+    """Create causal five-minute features from a CSV path or DataFrame.
+
+    With max_gap_fill_minutes, missing five-minute bins in runs of at most that
+    length are interpolated before the features are derived (inference input
+    only; see MAX_INPUT_GAP_FILL_MINUTES). Which optional sensors are inputs is
+    decided on the unfilled bins, so both frames have the same columns.
+    """
     raw = pd.read_csv(source, on_bad_lines="warn") if isinstance(source, (str, os.PathLike)) else source.copy()
     if "Timestamp" not in raw:
         raise ValueError("Weather data has no Timestamp column")
@@ -201,13 +290,33 @@ def build_feature_frame(source) -> pd.DataFrame:
             raise InsufficientForecastData(f"No available {column} observations")
 
     optional = [column for column in RAW_FEATURES if column not in target_columns]
+    # An optional sensor is a model input only while it reported in every row of
+    # the latest 12-hour window in which the station itself reported. A model is
+    # then never shown an absent sensor that its training data did not contain
+    # (zero-filled BME280 pressure sat 177 standard deviations from the training
+    # mean after 2026-11-18). When this set changes, the saved model's feature
+    # names no longer match, so prepare_forecast() retrains.
+    window = frame.iloc[-SEQUENCE_LENGTH:]
+    station = window["Combined_Temperature_C"].notna()
+    unavailable = [column for column in optional if (window[column].isna() & station).any()]
+    # Typical values come from observed bins only, also in the filled frame.
+    typical = {column: frame[column].median() for column in optional}
+    if max_gap_fill_minutes:
+        max_bins = int(max_gap_fill_minutes) // RESAMPLE_MINUTES
+        for column in RAW_FEATURES:
+            frame[column] = _interpolate_short_gaps(frame[column], max_bins)
+    # Pressure changes are taken before gaps are filled with typical values, so
+    # a gap gives no change instead of a jump to the fill value (about 1000 hPa
+    # with zeros). Interpolated short gaps have no jumps.
+    pressure = frame["Secondary_Pressure_hPa"].copy()
     for column in optional:
         frame[f"{column}_Available"] = frame[column].notna().astype(float)
-        frame[column] = frame[column].fillna(0.0)
+        # Older gaps get a typical observed value (flagged by the channel above)
+        # so that they do not stretch the scalers.
+        frame[column] = frame[column].fillna(0.0 if pd.isna(typical[column]) else typical[column])
 
     t = frame["Combined_Temperature_C"]
     rh = frame["Combined_Humidity_percent"]
-    pressure = frame["Secondary_Pressure_hPa"]
     frame["Dew_Point_C"] = _dew_point(t, rh)
     frame["VPD_kPa"] = 0.6108 * np.exp(17.27 * t / (t + 237.3)) * (1 - rh / 100)
     frame["Pressure_Change_1h_hPa"] = pressure.diff(12)
@@ -227,7 +336,13 @@ def build_feature_frame(source) -> pd.DataFrame:
     # neutral values; their corresponding availability channel remains zero.
     for column in ["Pressure_Change_1h_hPa", "Pressure_Change_3h_hPa"]:
         frame[column] = frame[column].fillna(0.0)
-    return frame
+    dropped = unavailable + [f"{column}_Available" for column in unavailable]
+    if "Secondary_Pressure_hPa" in unavailable:
+        dropped += ["Pressure_Change_1h_hPa", "Pressure_Change_3h_hPa"]
+    if dropped and not max_gap_fill_minutes:  # the unfilled build of the same data logs it
+        logging.info("Forecast inputs exclude sensors absent in the latest %d hours: %s",
+                     HISTORY_HOURS, ", ".join(unavailable))
+    return frame.drop(columns=dropped)
 
 
 def _tabular_summary(sequence: np.ndarray) -> np.ndarray:
@@ -297,12 +412,20 @@ def metric_report(actual, predicted):
 class WeatherForecaster:
     """Train, select, save, and run direct multi-horizon forecast models."""
 
-    def __init__(self, master_file=None, data=None, device=None, **_ignored):
+    def __init__(self, master_file=None, data=None, device=None, baselines_only=False, **_ignored):
+        """baselines_only: no training dataset is built (and none is required);
+        such a forecaster can only issue persistence and seasonal."""
         self.master_file = master_file
         self.device = device or torch.device("cpu")
-        self.frame = build_feature_frame(data if data is not None else master_file)
-        self.dataset = make_dataset(self.frame)
-        self.feature_names = self.dataset.feature_names
+        source = data if data is not None else master_file
+        if isinstance(source, (str, os.PathLike)):
+            source = pd.read_csv(source, on_bad_lines="warn")
+        # The gap-filled inference frame is built from the same rows, and only
+        # when the latest window of the unfilled frame is incomplete.
+        self._raw_data, self._input_frame = source, None
+        self.frame = build_feature_frame(source)
+        self.dataset = None if baselines_only else make_dataset(self.frame)
+        self.feature_names = list(self.frame.columns) if baselines_only else self.dataset.feature_names
         self.models = {}
         self.report = {}
         self.selected_model = "persistence"
@@ -440,14 +563,47 @@ class WeatherForecaster:
         }
         return self.report
 
-    def predict(self, model_name=None):
-        model_name = model_name or self.selected_model
+    def _latest_sequence(self):
+        """Inputs of the latest 12 hours; short station gaps interpolated (inference only)."""
         end = len(self.frame) - 1
         seq = self.frame.iloc[end-SEQUENCE_LENGTH+1:end+1].to_numpy(dtype=np.float32)
-        if len(seq) != SEQUENCE_LENGTH or not np.isfinite(seq).all():
-            raise InsufficientForecastData("Latest 12-hour feature sequence is incomplete")
+        if len(seq) == SEQUENCE_LENGTH and np.isfinite(seq).all():
+            return seq
+        if self._input_frame is None:
+            self._input_frame = self.frame
+            if self._raw_data is not None and MAX_INPUT_GAP_FILL_MINUTES:
+                filled = build_feature_frame(self._raw_data, max_gap_fill_minutes=MAX_INPUT_GAP_FILL_MINUTES)
+                if list(filled.columns) == list(self.frame.columns) and filled.index.equals(self.frame.index):
+                    self._input_frame = filled
+                    before = self.frame.iloc[-SEQUENCE_LENGTH:].isna().any(axis=1)
+                    after = filled.iloc[-SEQUENCE_LENGTH:].isna().any(axis=1)
+                    if (before & ~after).any():
+                        logging.info("Forecast inputs: %d of %d rows of the latest %d hours filled by interpolation "
+                                     "(station outages up to about %d min are filled)", int((before & ~after).sum()),
+                                     SEQUENCE_LENGTH, HISTORY_HOURS, MAX_FILLED_OUTAGE_MINUTES)
+        window = self._input_frame.iloc[end-SEQUENCE_LENGTH+1:end+1]
+        seq = window.to_numpy(dtype=np.float32)
+        if len(seq) == SEQUENCE_LENGTH and np.isfinite(seq).all():
+            return seq
+        bad = ~np.isfinite(window.to_numpy(dtype=float))
+        raise InsufficientForecastData(
+            f"Latest 12-hour feature sequence is incomplete: {int(bad.any(axis=1).sum())} of {len(window)} rows "
+            f"lack {', '.join(window.columns[bad.any(axis=0)])} (only station outages up to about "
+            f"{MAX_FILLED_OUTAGE_MINUTES} min are filled)"
+        )
+
+    def predict(self, model_name=None):
+        model_name = model_name or self.selected_model
         temp = float(self.frame["Combined_Temperature_C"].iloc[-1]); hum = float(self.frame["Combined_Humidity_percent"].iloc[-1])
-        if model_name == "seasonal":
+        if model_name in BASELINE_MODELS:
+            # They repeat observations and do not use the 12-hour window.
+            if not (np.isfinite(temp) and np.isfinite(hum)):
+                raise InsufficientForecastData("No current temperature and humidity observation")
+        else:
+            seq = self._latest_sequence()
+        if model_name == "persistence":
+            changes = np.zeros(len(TARGET_NAMES))
+        elif model_name == "seasonal":
             changes = np.zeros(len(TARGET_NAMES), dtype=np.float32)
             issued = self.frame.index[-1]
             for i, minutes in enumerate(FORECAST_MINUTES):
@@ -460,6 +616,8 @@ class WeatherForecaster:
             original = self.dataset; self.dataset = temporary
             try: changes = self._predict_model(model_name, np.array([0]))[0]
             finally: self.dataset = original
+        if model_name in GUARDED_MODELS:
+            check_forecast_plausible(model_name, temp, temp + changes[:N_HORIZONS], hum + changes[N_HORIZONS:])
         intervals = self.model_residual_quantiles.get(model_name, self.residual_quantiles)
         low_delta, high_delta = intervals if intervals is not None else (np.zeros(len(TARGET_NAMES)), np.zeros(len(TARGET_NAMES)))
         rows=[]; issued=self.frame.index[-1]
@@ -479,7 +637,8 @@ class WeatherForecaster:
         return pd.DataFrame(rows)
 
     def save_model(self, path):
-        payload = {k: v for k, v in self.__dict__.items() if k not in {"frame", "dataset", "device"}}
+        payload = {k: v for k, v in self.__dict__.items()
+                   if k not in {"frame", "dataset", "device", "_raw_data", "_input_frame"}}
         if "tcn" in self.models:
             # Save CPU copies so the model still loads if the GPU is unavailable.
             payload["tcn_state"] = {k: v.cpu() for k, v in self.models["tcn"].state_dict().items()}; payload["models"] = {k:v for k,v in self.models.items() if k != "tcn"}

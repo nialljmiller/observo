@@ -14,6 +14,22 @@ logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 BASE_DIR = Path("/media/data/weather_station")
 PROCESSING_POLL_SECONDS = 30
+# Processing starts only after its inputs have stayed unchanged this long.  One
+# Pi upload burst (both CSVs plus one or two camera images) normally spans up to
+# about 60 s; without this wait the second image of a pair started a second,
+# redundant run (2026-12-05: 36 of 74 runs in 4 h found nothing new).
+PROCESSING_QUIET_SECONDS = 90
+# Upper bound on that wait when inputs keep changing (for example a backlog
+# catch-up), so products are never held back indefinitely.
+PROCESSING_MAX_DEFER_SECONDS = 600
+
+INGEST_POLL_SECONDS = 30
+# The ingest script runs only when an uploaded file changed (2026-12-05: 388 of
+# 427 runs in 4 h found nothing new).  A file changed this recently may still be
+# in transfer, in which case the ingest script defers it; such a state is not
+# recorded as handled, so the next poll runs the ingest again.
+INGEST_MIN_SETTLED_SECONDS = 10
+INGEST_INPUTS = (BASE_DIR / "weather_data.csv", BASE_DIR / "system_usage.csv")
 
 
 def secure_runtime_permissions():
@@ -67,6 +83,34 @@ def processing_input_signature():
         _latest_camera_signature(),
     )
 
+
+def _upload_signature(path):
+    try:
+        stat = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    # Inode and ctime catch an upload that replaces the file by rename while
+    # keeping the sender's mtime (rsync -t).
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def ingest_input_signature():
+    """State of the uploaded files the ingest script reads."""
+    return tuple(_upload_signature(path) for path in INGEST_INPUTS)
+
+
+def ingest_inputs_settled(min_age_seconds):
+    """True when no uploaded file was modified or replaced in the last min_age_seconds."""
+    now = time.time()
+    for path in INGEST_INPUTS:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        if now - max(stat.st_mtime, stat.st_ctime) < min_age_seconds:
+            return False
+    return True
+
                    
 def run_script_with_timeout(cmd, timeout_seconds):
     """
@@ -113,28 +157,6 @@ def kill_zombie_processes():
 
 
 
-def run_git_commit():
-    """Runs the git auto-commit script in a loop."""
-    while True:
-        try:
-            subprocess.run([sys.executable, "git_auto_commit.py"], check=True)
-            retry_time = 36000  # 10 hour
-        except subprocess.CalledProcessError as e:
-            retry_time = 300  # 5 minutes
-            logging.error(f"Git auto-commit script crashed with exit code {e.returncode}. Restarting in {retry_time} seconds...")
-        except Exception as e:
-            retry_time = 300  # 5 minutes
-            logging.error(f"Unexpected error in git auto-commit script: {e}. Restarting in {retry_time} seconds...")
-        
-        # Clean up RAM and kill zombie processes
-        clean_ram()
-        kill_zombie_processes()
-
-        # Wait before restarting
-        logging.info("Next git supervisor restart in %d seconds", retry_time)
-        time.sleep(retry_time)
-
-
 def run_email_alerts():
     """Runs the email alert system script once per hour."""
     while True:
@@ -163,12 +185,22 @@ def run_email_alerts():
 
 
 def run_ingest():
-    """Runs the weather ingest script in a loop."""
+    """Run the weather ingest script whenever an uploaded file has changed."""
     ingest_timeout = 300  # 5 minutes
+    handled_signature = None
     while True:
+        signature = ingest_input_signature()
+        if signature == handled_signature:
+            time.sleep(INGEST_POLL_SECONDS)
+            continue
+        settled = ingest_inputs_settled(INGEST_MIN_SETTLED_SECONDS)
         try:
             run_script_with_timeout([sys.executable, "server_weather_ingest.py"], ingest_timeout)
-            retry_time = 30
+            retry_time = INGEST_POLL_SECONDS
+            # Skip later runs only while the uploads stay exactly as they were
+            # before and after this run, and were not in transfer when it began.
+            if settled and ingest_input_signature() == signature:
+                handled_signature = signature
         except subprocess.CalledProcessError as e:
             retry_time = 5
             logging.error(f"Ingest script crashed with exit code {e.returncode}. Restarting in {retry_time} seconds...")
@@ -187,14 +219,38 @@ def run_ingest():
 
 
 def run_processing():
-    """Run processing initially and thereafter only when an input changes."""
+    """Run processing initially and thereafter once changed inputs have settled."""
     processing_timeout = 1800  # 30 minutes
     last_processed_signature = None
+    observed_signature = None
+    observed_since = None
+    pending_since = None
     while True:
         current_signature = processing_input_signature()
+        now = time.monotonic()
         if current_signature == last_processed_signature:
+            pending_since = None
             time.sleep(PROCESSING_POLL_SECONDS)
             continue
+        if current_signature != observed_signature:
+            observed_signature = current_signature
+            observed_since = now
+        if pending_since is None:
+            pending_since = now
+        quiet_for = now - observed_since
+        pending_for = now - pending_since
+        # The first run after start-up (and retries after a failed first run)
+        # go ahead at once, as before.
+        if (last_processed_signature is not None
+                and quiet_for < PROCESSING_QUIET_SECONDS
+                and pending_for < PROCESSING_MAX_DEFER_SECONDS):
+            time.sleep(PROCESSING_POLL_SECONDS)
+            continue
+        logging.info(
+            "Processing inputs unchanged for %.0f s (pending %.0f s); starting run",
+            quiet_for, pending_for,
+        )
+        pending_since = None
         attempted_signature = current_signature
         try:
             run_script_with_timeout([sys.executable, "server_weather_processing.py"], processing_timeout)
@@ -227,7 +283,6 @@ if __name__ == "__main__":
         threading.Thread(target=run_ingest),
         threading.Thread(target=run_processing),
         threading.Thread(target=run_email_alerts),
-        threading.Thread(target=run_git_commit),
     ]
 
 
