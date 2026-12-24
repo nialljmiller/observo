@@ -21,6 +21,7 @@ config/storm_alerts.json
 /*.png
 /*.gif
 /images/
+/previews/
 
 # Models / large weights
 /*.pt

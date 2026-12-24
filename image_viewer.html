@@ -56,7 +56,7 @@
 </head>
 <body>
   <h1>Weather Station Image Gallery</h1>
-  <p><a href="Weather.html">&#8592; Back to the weather station</a> &middot; Times are Eastern (station local time).</p>
+  <p><a href="Weather.html">&#8592; Back to the weather station</a> &middot; Times are Eastern (station local time). Select an image to see it in full size.</p>
   <p id="status" role="status">Loading images&hellip;</p>
   <div class="gallery" id="gallery"></div>
 <div id="pagination"></div>
@@ -96,14 +96,14 @@
       const list = await response.json();
       totalImages = list.total;
       status.textContent = totalImages ? "" : "No images are available.";
-      renderPage(list.images);
+      renderPage(list.images, new Set(list.previews || []));
     } catch (error) {
       status.textContent = "The image list is temporarily unavailable.";
       console.error("Could not load the image list:", error);
     }
   }
 
-  function renderPage(imagesToShow) {
+  function renderPage(imagesToShow, previews) {
     let gallery = document.getElementById("gallery");
     gallery.innerHTML = "";
 
@@ -112,13 +112,15 @@
       container.classList.add("image-container");
 
       let img = document.createElement("img");
-      img.src = `${imageDir}/${file}`;
+      const fullImage = `${imageDir}/${file}`;
+      img.onerror = () => { img.onerror = null; img.src = fullImage; };
+      img.src = previews.has(file) ? `previews/${file}` : fullImage;
       img.alt = `Camera image, ${formatFilename(file)}`;
       const upsideDown = file < UPSIDE_DOWN_BEFORE;
       img.classList.toggle("upside-down", upsideDown);
       img.loading = "lazy";
       img.decoding = "async";
-      img.onclick = () => openLightbox(img.src, upsideDown);
+      img.onclick = () => openLightbox(fullImage, upsideDown);
 
       let caption = document.createElement("div");
       caption.classList.add("filename");

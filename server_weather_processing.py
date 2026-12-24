@@ -1350,6 +1350,38 @@ def save_latest_copy(
     return True
 
 
+PREVIEW_KEEP_NEWEST = 7_200   # about a month; older gallery pages show the full images
+PREVIEW_MAX_PER_RUN = 40
+
+
+def update_gallery_previews(image_dir, preview_dir, newest=PREVIEW_KEEP_NEWEST, limit=PREVIEW_MAX_PER_RUN):
+    """Make small copies of the newest camera images for image_viewer.html.
+
+    Works from the newest image backwards, at most ``limit`` per call, so an
+    empty folder fills up over many runs without a long run. Returns the
+    number of previews made.
+    """
+    os.makedirs(preview_dir, exist_ok=True)
+    existing = set(os.listdir(preview_dir))
+    missing = [path for path in reversed(_camera_images(image_dir)[-newest:])
+               if os.path.basename(path) not in existing]
+    made = 0
+    for path in missing[:limit]:
+        name = os.path.basename(path)
+        temporary = os.path.join(preview_dir, f".{name}.tmp")
+        try:
+            with Image.open(path) as source:
+                source.draft("RGB", (1280, 960))  # decode at reduced size: several times faster
+                preview = source.convert("RGB")
+                preview.thumbnail((640, 480), Image.Resampling.LANCZOS)
+                preview.save(temporary, format="JPEG", quality=78, optimize=True)
+            os.replace(temporary, os.path.join(preview_dir, name))
+            made += 1
+        except Exception as exc:  # the gallery then shows the full image
+            logging.info("No gallery preview for %s: %s", name, exc)
+    return made
+
+
 def _parse_image_timestamp(path):
     name = os.path.splitext(os.path.basename(path))[0]
     try:
@@ -1951,6 +1983,10 @@ def main():
         save_latest_copy(IMAGE_DIR)
     except Exception as exc:
         logging.warning("save_latest_copy failed: %s", exc)
+    try:
+        update_gallery_previews(IMAGE_DIR, os.path.join(BASE_DIR, "previews"))
+    except Exception as exc:
+        logging.warning("update_gallery_previews failed: %s", exc)
 
     # Always regenerate every panel from whatever measurements are genuinely
     # available. One sensor outage is a degraded channel, not a processor crash.

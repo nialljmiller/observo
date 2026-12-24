@@ -14,7 +14,10 @@ if ($names === false) {
     exit;
 }
 $names = preg_grep('/^\d{8}_\d{6}\.jpg$/D', $names);
+$images = array_values(array_slice($names, ($page - 1) * PER_PAGE, PER_PAGE));
 echo json_encode([
     'total' => count($names),
-    'images' => array_values(array_slice($names, ($page - 1) * PER_PAGE, PER_PAGE)),
+    'images' => $images,
+    // The images that have a small copy in previews/ (the newest ones).
+    'previews' => array_values(array_filter($images, fn($name) => is_file(__DIR__ . '/previews/' . $name))),
 ]);
