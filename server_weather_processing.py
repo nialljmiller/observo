@@ -50,6 +50,7 @@ from forecast_verification import (
 )
 from storm_warning import generate_storm_warning_products
 from rain_detection import generate_rain_products
+from epaper_page import update_epaper
 from weather_schema import (
     WEATHER_COLUMNS,
     WEATHER_NUMERIC_COLUMNS,
@@ -2042,6 +2043,11 @@ def main():
         os.path.join(BASE_DIR, "small_summary.html"),
         flags,
     )
+
+    try:
+        update_epaper(master_data, predict_data, BASE_DIR, LOCAL_TZ)
+    except Exception as exc:
+        logging.warning("ePaper display update failed: %s", exc)
 
     try:
         generate_thermodynamic_state_video(master_data, THERMODYNAMIC_VIDEO)

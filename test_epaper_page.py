@@ -1,0 +1,109 @@
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+import epaper_page as page
+
+TZ = ZoneInfo("America/New_York")
+LAST = pd.Timestamp("2026-12-25T18:00:00Z")
+COLOURS = {page.BLACK, page.WHITE, page.RED, page.BLUE, page.YELLOW, page.GREEN}
+
+
+def weather(offset=0.0):
+    times = pd.date_range(end=LAST, periods=26 * 120, freq="30s")
+    wave = np.sin(np.linspace(0, 6, len(times)))
+    return pd.DataFrame({"Timestamp": times, "Ambient_Temperature_C": 8 + 5 * wave + offset,
+                         "Ambient_Humidity_percent": 55 + 20 * wave, "Secondary_Pressure_hPa": np.linspace(1015, 1005, len(times))})
+
+
+def forecast(offset=0.0):
+    minutes = np.arange(5, 305, 5)
+    return pd.DataFrame({"Timestamp": LAST + pd.to_timedelta(minutes, unit="min"), "Horizon_Minutes": minutes,
+                         "Predicted_Temperature_C": 7 - minutes / 60 + offset, "Temperature_Lower_C": 6 - minutes / 40 + offset,
+                         "Temperature_Upper_C": 8 - minutes / 90 + offset, "Predicted_Humidity_percent": 60.0})
+
+
+class EpaperPageTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name)
+        (self.base / "config").mkdir()
+        (self.base / "config" / "storm_alerts.json").write_text('{"latitude": 40.0, "longitude": -75.0}')
+
+    def draw(self, data, predictions, late=timedelta(0)):
+        image = page.draw_page(page.collect(data, predictions, self.base, TZ), LAST.to_pydatetime() + late, TZ)
+        self.assertEqual(image.size, (800, 480))
+        self.assertLessEqual({c for _, c in image.getcolors(100000)}, COLOURS)
+        return image
+
+    def test_values(self):
+        data = weather()
+        d = page.collect(data, forecast(), self.base, TZ)
+        self.assertAlmostEqual(d["t"], data["Ambient_Temperature_C"].tail(3).mean())
+        self.assertLess(d["dp"], -1)
+        self.assertEqual([f[1] for f in d["fc"]][-1], 300)
+
+    def test_uses_all_six_colours(self):
+        stamp = LAST.isoformat()
+        (self.base / "rain_evidence.json").write_text(json.dumps({"timestamp": stamp, "level": "dry"}))
+        self.assertEqual({c for _, c in self.draw(weather(), forecast()).getcolors(100000)}, COLOURS)
+
+    def test_awkward_inputs(self):
+        stamp = LAST.isoformat()
+        (self.base / "storm_warning.json").write_text(json.dumps({"timestamp": stamp, "level": "rapid_deterioration"}))
+        (self.base / "official_storm_alerts.json").write_text(json.dumps(
+            {"checked_at": stamp, "active": [{"event": "Severe Thunderstorm Warning"}, {"event": "Flood Watch"}]}))
+        self.draw(weather(-25), forecast(-25))
+        (self.base / "rain_evidence.json").write_text("not json")
+        self.draw(weather(30), pd.DataFrame(columns=["Timestamp", "Predicted_Temperature_C"]))
+        empty = weather()
+        empty[["Ambient_Temperature_C", "Ambient_Humidity_percent", "Secondary_Pressure_hPa"]] = np.nan
+        self.draw(empty, None)
+        (self.base / "config" / "storm_alerts.json").unlink()
+        self.draw(weather(), forecast())
+
+    def test_old_data_turns_the_header_red(self):
+        self.assertEqual(self.draw(weather(), forecast()).getpixel((400, 5)), page.BLACK)
+        self.assertEqual(self.draw(weather(), forecast(), timedelta(hours=1)).getpixel((400, 5)), page.RED)
+
+    def test_one_page_per_half_hour_and_retry_after_failure(self):
+        sent = []
+        start = datetime(2026, 12, 25, 18, 1, tzinfo=timezone.utc).timestamp()
+        run = lambda minutes, send: page.update_epaper(weather(), forecast(), self.base, TZ, start + 60 * minutes, send)
+
+        def unreachable(png):
+            raise OSError("display is off")
+
+        with self.assertRaises(OSError):
+            run(0, unreachable)
+        self.assertTrue(run(6, sent.append))
+        self.assertFalse(run(12, sent.append))
+        self.assertFalse(run(28, sent.append))
+        self.assertTrue(run(30, sent.append))
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(sent[0].startswith(b"\x89PNG"))
+
+    def test_watchdog_check_sends_only_when_uploads_stop(self):
+        upload = self.base / page.UPLOAD_FILE
+        weather().to_csv(upload, index=False)
+        forecast().to_csv(self.base / "predictions.csv", index=False)
+        os.utime(upload, (LAST.timestamp(),) * 2)
+        sent = []
+        check = lambda minutes: page.update_if_stale(self.base, TZ, LAST.timestamp() + 60 * minutes, sent.append)
+        self.assertFalse(check(10))
+        self.assertTrue(check(31))
+        self.assertFalse(check(36))
+        self.assertTrue(check(61))
+        self.assertEqual(page.Image.open(page.io.BytesIO(sent[0])).getpixel((400, 5)), page.RED)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,6 +32,10 @@ INGEST_POLL_SECONDS = 30
 INGEST_MIN_SETTLED_SECONDS = 10
 INGEST_INPUTS = (BASE_DIR / "weather_data.csv", BASE_DIR / "system_usage.csv")
 
+# Processing sends the ePaper page, but runs only when new data arrives.  This
+# check keeps the page honest once uploads stop (its header turns red).
+EPAPER_CHECK_SECONDS = 300
+
 
 def secure_runtime_permissions():
     """Keep application source and private runtime files out of Apache's reach."""
@@ -300,6 +304,16 @@ def run_processing():
         time.sleep(proc_retry_time)
 
 
+def run_epaper_check():
+    """Send the ePaper page while the station is not uploading."""
+    while True:
+        time.sleep(EPAPER_CHECK_SECONDS)
+        try:
+            run_script_with_timeout([sys.executable, "epaper_page.py", "--if-stale"], 120)
+        except Exception as e:
+            logging.warning(f"ePaper check failed: {e}. Next check in {EPAPER_CHECK_SECONDS} seconds.")
+
+
 if __name__ == "__main__":
     secure_runtime_permissions()
     # Create threads for each process
@@ -307,6 +321,7 @@ if __name__ == "__main__":
         threading.Thread(target=run_ingest),
         threading.Thread(target=run_processing),
         threading.Thread(target=run_email_alerts),
+        threading.Thread(target=run_epaper_check),
     ]
 
 
