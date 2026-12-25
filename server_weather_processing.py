@@ -1636,6 +1636,24 @@ def plot_pi_system_stats(csv_file=None, output_image=None):
     os.replace(tmp, output_image)
 
 
+# The forecaster and forecasts of this run, kept by prepare_forecast() for
+# run_shadow_forecasts().
+_latest_issue = None
+
+
+def run_shadow_forecasts():
+    """Compare models trained on all data with the live ones (forecast_shadow.py).
+
+    Runs after every product has been written; nothing published uses it."""
+    if _latest_issue is None:
+        return
+    try:
+        import forecast_shadow
+        forecast_shadow.run(*_latest_issue, MASTER_FILE, MODEL_FILE)
+    except Exception as exc:
+        logging.warning("Shadow forecasts failed: %s", exc)
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -1813,6 +1831,8 @@ def prepare_forecast(master_file: str) -> pd.DataFrame:
         "Humidity_Lower_percent", "Humidity_Upper_percent", "Model", "Validation_Score",
     ]
     empty = pd.DataFrame(columns=columns)
+    global _latest_issue
+    _latest_issue = None
     predictions, added = empty, 0
     forecaster, models_ready = _load_or_train_forecaster(master_file)
     if forecaster is not None:
@@ -1864,6 +1884,8 @@ def prepare_forecast(master_file: str) -> pd.DataFrame:
                     logging.info("Publishing the %s forecast (%s)", published, reason)
                 forecaster.save_predictions_to_csv(forecasts[published], PREDICT_FILE)
                 predictions = forecasts[published]
+                if models_ready:
+                    _latest_issue = (forecaster, forecasts, published)
         except Exception as exc:
             logging.warning("Forecast inference failed: %s", exc)
         if models_ready:
@@ -2039,6 +2061,7 @@ def main():
         logging.warning("System-stat plotting failed: %s", exc)
 
     run_wildlife_detection()
+    run_shadow_forecasts()
     logging.info("Weather processing complete")
     return 0
 
