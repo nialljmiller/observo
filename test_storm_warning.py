@@ -26,7 +26,45 @@ def fixture(*, pressure_drop=0, humidity_rise=0, temperature_change=0):
     })
 
 
+def with_history(data, days=8, daily_change=None):
+    """``data`` preceded by days with the same values, or with ``daily_change`` applied."""
+    earlier = [data.assign(Timestamp=data["Timestamp"] - pd.Timedelta(days=day)) for day in range(days, 0, -1)]
+    return pd.concat([daily_change(part) if daily_change else part for part in earlier] + [data], ignore_index=True)
+
+
+def quiet(part):
+    """The same day without any change of humidity or temperature."""
+    return part.assign(Ambient_Humidity_percent_Smoothed=55.0, Ambient_Temperature_C_Smoothed=22.0,
+                       Secondary_Pressure_hPa_Smoothed=1012.0)
+
+
 class StormWarningTests(unittest.TestCase):
+    def test_usual_changes_for_the_hour_are_not_scored(self):
+        evening = fixture(pressure_drop=6, humidity_rise=24, temperature_change=-5)
+        alone, usual = evening, with_history(evening)
+        unusual = with_history(evening, daily_change=quiet)
+        self.assertGreaterEqual(calculate_storm_outlook(alone)["score"], 60)  # nothing to compare with
+        self.assertLess(calculate_storm_outlook(usual)["score"], 5)  # normals are 10-minute means
+        self.assertEqual(calculate_storm_outlook(unusual)["score"], calculate_storm_outlook(alone)["score"])
+        self.assertIn("usual at this hour", calculate_storm_outlook(usual)["evidence"][0])
+        rain = {name: calculate_rain_evidence(data) for name, data in (("usual", usual), ("unusual", unusual))}
+        for part in ("humidity_above_normal", "humidity_rise", "cooling"):
+            self.assertLess(rain["usual"]["components"][part], 1.5)
+            self.assertGreater(rain["unusual"]["components"][part], 0)
+
+    def test_normal_uses_only_enough_earlier_days(self):
+        from daily_normal import DailyNormal
+        column, day = "Ambient_Humidity_percent_Smoothed", fixture(humidity_rise=12)
+        end = day["Timestamp"].iloc[-1]
+        self.assertTrue(np.isnan(DailyNormal(with_history(day, days=4), [column]).level(column, end)))
+        data = with_history(day, days=5)
+        before = DailyNormal(data, [column])
+        self.assertAlmostEqual(before.level(column, end), 67, delta=.5)
+        self.assertAlmostEqual(before.change(column, end, pd.Timedelta(hours=1)), 4, delta=.3)
+        later = pd.concat([data, day.assign(Timestamp=day["Timestamp"] + pd.Timedelta(days=1), **{column: 0.0})])
+        self.assertEqual(DailyNormal(later, [column]).level(column, end), before.level(column, end))
+        self.assertTrue(np.isnan(DailyNormal(data, ["absent"]).level("absent", end)))
+
     def test_stable_weather_is_normal(self):
         result = calculate_storm_outlook(fixture())
         self.assertEqual(result["level"], "normal")
@@ -58,19 +96,17 @@ class StormWarningTests(unittest.TestCase):
             data["Camera_Lux_Recent_Smoothed"] = np.geomspace(100000.0, 1000.0, len(data))
             return data
 
-        for coordinates, end, storm_scored, rain_scored in (
-            (place, "2026-12-21T17:30:00Z", True, True),    # 4.1 h before sunset
-            (place, "2026-12-21T19:09:00Z", True, False),   # 2.5 h
-            (place, "2026-12-21T20:39:00Z", False, False),  # 1 h
-            (place, "2026-12-21T21:59:00Z", False, False),  # after sunset
-            (None, "2026-12-21T20:39:00Z", True, True),     # no coordinates: as before
+        for coordinates, end, storm_scored in (
+            (place, "2026-12-21T17:30:00Z", True),    # 4.1 h before sunset
+            (place, "2026-12-21T19:09:00Z", True),    # 2.5 h
+            (place, "2026-12-21T20:39:00Z", False),   # 1 h
+            (place, "2026-12-21T21:59:00Z", False),   # after sunset
+            (None, "2026-12-21T20:39:00Z", True),     # no coordinates: as before
         ):
             with self.subTest(end=end, coordinates=coordinates), mock.patch("daylight._coordinates", return_value=coordinates):
-                storm, rain = calculate_storm_outlook(darkening(end)), calculate_rain_evidence(darkening(end))
+                storm = calculate_storm_outlook(darkening(end))
                 self.assertEqual(storm["components"]["light"] > 0, storm_scored)
-                self.assertEqual(rain["components"]["light"] > 0, rain_scored)
                 self.assertIsNotNone(storm["metrics"]["daylight_lux_ratio"])
-                self.assertIsNotNone(rain["metrics"]["light_3h_ratio"])
                 self.assertEqual(any("lux fell" in text for text in storm["evidence"]), storm_scored)
 
     def test_missing_sensors_are_not_reported_as_quiet_weather(self):
@@ -246,7 +282,7 @@ class StormWarningTests(unittest.TestCase):
             self.assertEqual(len(pd.read_csv(path)), len(filled))
 
     def test_rain_evidence_is_independent_and_responds_to_cooling_humidification(self):
-        data = fixture(humidity_rise=18, temperature_change=-4)
+        data = with_history(fixture(humidity_rise=18, temperature_change=-4), daily_change=quiet)
         result = calculate_rain_evidence(data)
         self.assertGreaterEqual(result["score"], 45)
         self.assertIn(result["level"], {"possible", "likely"})

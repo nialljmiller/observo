@@ -102,7 +102,7 @@
                 document.getElementById('rain-headline').textContent = value.headline || 'Local rain evidence';
                 document.getElementById('rain-score').textContent = `${Number(value.score).toFixed(0)} / 100`;
                 document.getElementById('rain-detail').textContent = (value.evidence || []).join(' · ');
-                document.getElementById('rain-approach').textContent = `${value.approach_headline || 'Developing-rain signal unavailable'} · ${Number(value.approach_score || 0).toFixed(0)} / 100`;
+                document.getElementById('rain-approach').textContent = `${value.approach_headline || 'Rain-signal trend unavailable'} · ${Number(value.approach_score || 0).toFixed(0)} / 100`;
             } catch (error) {
                 document.getElementById('rain-headline').textContent = 'No current rain evidence';
             }
@@ -136,7 +136,7 @@
 
     <div class="section-bar">&#9670; How the Score Works</div>
     <section class="content">
-        <p>The score summarises recent changes measured at this station. It is an explainable evidence score, not a neural-network probability. Falling pressure contributes most; rising humidity, rapid temperature change and an unusual daytime light drop add supporting evidence. Agreement between pressure and humidity earns an additional convergence component.</p>
+        <p>The score summarises recent changes measured at this station. It is an explainable evidence score, not a neural-network probability. Falling pressure contributes most; rising humidity, rapid temperature change and an unusual daytime light drop add supporting evidence. Agreement between pressure and humidity earns an additional convergence component. Each change is compared with the usual change at the same time of day over the previous 14 days, so the normal afternoon pressure dip and evening humidity rise do not count.</p>
         <table>
             <thead><tr><th>Score</th><th>Display</th><th>Meaning</th></tr></thead>
             <tbody>
@@ -150,11 +150,11 @@
         <table>
             <thead><tr><th>Component</th><th>Maximum</th><th>Evidence used</th></tr></thead>
             <tbody>
-                <tr><td>Pressure</td><td>50</td><td>Pressure falls over one and three hours.</td></tr>
-                <tr><td>Humidity</td><td>20</td><td>Relative-humidity rise over one hour.</td></tr>
-                <tr><td>Temperature</td><td>10</td><td>Absolute temperature shift over one hour.</td></tr>
+                <tr><td>Pressure</td><td>50</td><td>Pressure falls over one and three hours, beyond the usual fall at that hour.</td></tr>
+                <tr><td>Humidity</td><td>20</td><td>Relative-humidity rise over one hour, beyond the usual rise at that hour.</td></tr>
+                <tr><td>Temperature</td><td>10</td><td>Temperature change over one hour, compared with the usual change at that hour.</td></tr>
                 <tr><td>Camera light</td><td>10</td><td>Rapid daylight-only light reduction over 30 minutes. Not scored in the last two hours before sunset.</td></tr>
-                <tr><td>Convergence</td><td>10</td><td>Pressure falling while humidity rises.</td></tr>
+                <tr><td>Convergence</td><td>10</td><td>Pressure falling while humidity rises, both beyond what is usual at that hour.</td></tr>
             </tbody>
         </table>
     </section>
@@ -167,6 +167,7 @@
     </section>
     <div class="section-bar">&#9670; Independent Rain Evidence</div>
     <section class="content">
+        <p>The station has no rain gauge. The rain score judges how rain-like the air is: how humid it is (35 points), how much more humid than usual at that hour (35), and how much faster than usual it is moistening (15) and cooling (15). Usual means the previous 14 days. Compared with hourly rain at Raleigh-Durham airport from mid-November to late December 2026, scores of 45 or more caught about 7 in 10 rainy hours, but about 6 in 10 such hours had no rain at the airport. The dashed line shows a rising signal; it is not a forecast.</p>
         <figure class="plot"><img loading="lazy" decoding="async" src="/weather/rain_evidence_24h.png" alt="Independent local rain evidence over 24 hours"><figcaption>Rain evidence — last 24 hours</figcaption></figure>
         <figure class="plot"><img loading="lazy" decoding="async" src="/weather/rain_evidence_7d.png" alt="Independent local rain evidence over seven days"><figcaption>Rain evidence — last 7 days</figcaption></figure>
     </section>

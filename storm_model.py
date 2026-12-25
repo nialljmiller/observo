@@ -34,6 +34,9 @@ FEATURE_COLUMNS = [
 CONFIRMED_WARNING_CATEGORIES = {
     "tornado_warning", "severe_thunderstorm_warning",
 }
+# Raise this when the meaning of the score components changes: the forest is then
+# retrained at once. 2: changes are judged against the usual change at that hour.
+SCORE_VERSION = 2
 PREWARNING_HORIZON = pd.Timedelta(hours=3)
 TARGET_DESCRIPTION = "A qualifying NWS warning begins within three hours or is active at the station"
 
@@ -233,9 +236,10 @@ def update_daily_model(history, alerts, outlook, base_dir, now=None, local_tz=No
     confirmed_events = int(alerts[alerts["Category"].isin(CONFIRMED_WARNING_CATEGORIES)]["Alert_ID"].nunique()) if not alerts.empty else 0
     if (previous.get("last_attempt_date") != str(now.date())
             or previous.get("target") != TARGET_DESCRIPTION
+            or previous.get("score_version") != SCORE_VERSION
             or previous.get("confirmed_warning_events") != confirmed_events):
         model, report = train_random_forest(history, alerts)
-        report.update({"last_attempt_date": str(now.date()), "updated_at": now.isoformat()})
+        report.update({"score_version": SCORE_VERSION, "last_attempt_date": str(now.date()), "updated_at": now.isoformat()})
         if model is not None:
             temporary = model_path.with_suffix(".pkl.tmp")
             with temporary.open("wb") as handle:

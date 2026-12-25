@@ -14,6 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from daily_normal import DailyNormal
 from daylight import evening_light
 from plot_theme import COLORS, add_figure_header, apply_weather_plot_theme
 from storm_alerts import TRACKED_CATEGORIES, refresh_official_alerts
@@ -60,8 +61,19 @@ def _level(score: float) -> tuple[str, str]:
     return "normal", "No strong local storm signal"
 
 
-def calculate_storm_outlook(data: pd.DataFrame) -> dict:
-    """Score recent changes; this detects local evidence rather than radar weather."""
+PRESSURE = "Secondary_Pressure_hPa_Smoothed"
+HUMIDITY = "Ambient_Humidity_percent_Smoothed"
+TEMPERATURE = "Ambient_Temperature_C_Smoothed"
+
+
+def calculate_storm_outlook(data: pd.DataFrame, normal: DailyNormal | None = None) -> dict:
+    """Score recent changes; this detects local evidence rather than radar weather.
+
+    Each change is judged against the usual change at this time of day, because
+    pressure dips every afternoon and humidity rises every evening. ``normal``
+    holds the usual changes; by default it is made from ``data``. With too few
+    earlier days a change is judged as it is.
+    """
     frame = data.copy().sort_values("Timestamp")
     frame["Timestamp"] = pd.to_datetime(frame["Timestamp"], errors="coerce", utc=True)
     frame = frame.dropna(subset=["Timestamp"])
@@ -69,9 +81,8 @@ def calculate_storm_outlook(data: pd.DataFrame) -> dict:
         raise ValueError("No timestamped observations for storm outlook")
     latest = frame["Timestamp"].iloc[-1]
 
-    pressure_col = "Secondary_Pressure_hPa_Smoothed"
-    humidity_col = "Ambient_Humidity_percent_Smoothed"
-    temperature_col = "Ambient_Temperature_C_Smoothed"
+    pressure_col, humidity_col, temperature_col = PRESSURE, HUMIDITY, TEMPERATURE
+    normal = DailyNormal(frame, (PRESSURE, HUMIDITY, TEMPERATURE)) if normal is None else normal
     lux_col = "Camera_Lux_Recent_Smoothed"
 
     def change(column, delta):
@@ -89,10 +100,21 @@ def calculate_storm_outlook(data: pd.DataFrame) -> dict:
     if np.isfinite(current_lux) and np.isfinite(prior_lux) and prior_lux >= 500 and current_lux >= 50:
         daylight_ratio = max(0.0, min(1.0, current_lux / prior_lux))
 
-    p1_drop = max(0.0, -pressure_1h) if np.isfinite(pressure_1h) else 0.0
-    p3_drop = max(0.0, -pressure_3h) if np.isfinite(pressure_3h) else 0.0
-    rh_rise = max(0.0, humidity_1h) if np.isfinite(humidity_1h) else 0.0
-    temp_shift = abs(temperature_1h) if np.isfinite(temperature_1h) else 0.0
+    usual_p1 = normal.change(pressure_col, latest, pd.Timedelta(hours=1))
+    usual_p3 = normal.change(pressure_col, latest, pd.Timedelta(hours=3))
+    usual_rh = normal.change(humidity_col, latest, pd.Timedelta(hours=1))
+    usual_t = normal.change(temperature_col, latest, pd.Timedelta(hours=1))
+
+    def unusual(measured, usual):
+        """The part of a change that is not usual at this hour; 0 when not measured."""
+        if not np.isfinite(measured):
+            return 0.0
+        return measured - usual if np.isfinite(usual) else measured
+
+    p1_drop = max(0.0, -unusual(pressure_1h, usual_p1))
+    p3_drop = max(0.0, -unusual(pressure_3h, usual_p3))
+    rh_rise = max(0.0, unusual(humidity_1h, usual_rh))
+    temp_shift = abs(unusual(temperature_1h, usual_t))
     light_scored = np.isfinite(daylight_ratio) and not evening_light(latest, EVENING_LIGHT_HOURS)
     lux_drop = 1.0 - daylight_ratio if light_scored else 0.0
 
@@ -105,12 +127,13 @@ def calculate_storm_outlook(data: pd.DataFrame) -> dict:
     level, headline = _level(score)
 
     evidence = []
+    usual_text = lambda value, digits: f" (usual at this hour {value:+.{digits}f})" if np.isfinite(value) else ""
     if np.isfinite(pressure_1h):
-        evidence.append(f"Pressure changed {pressure_1h:+.1f} hPa in 1 hour")
+        evidence.append(f"Pressure changed {pressure_1h:+.1f} hPa in 1 hour{usual_text(usual_p1, 1)}")
     if np.isfinite(humidity_1h):
-        evidence.append(f"Humidity changed {humidity_1h:+.0f} percentage points in 1 hour")
+        evidence.append(f"Humidity changed {humidity_1h:+.0f} percentage points in 1 hour{usual_text(usual_rh, 0)}")
     if np.isfinite(temperature_1h):
-        evidence.append(f"Temperature changed {temperature_1h:+.1f} °C in 1 hour")
+        evidence.append(f"Temperature changed {temperature_1h:+.1f} °C in 1 hour{usual_text(usual_t, 1)}")
     if light_scored and daylight_ratio < 0.7:
         evidence.append(f"Daylight camera lux fell {100 * (1 - daylight_ratio):.0f}% in 30 minutes")
     if not (np.isfinite(pressure_1h) or np.isfinite(pressure_3h)) and evidence:
@@ -218,12 +241,13 @@ def backfill_recent_history(data: pd.DataFrame, path: Path, lookback_days=7) -> 
     recent["Bucket"] = recent["Timestamp"].dt.floor("15min")
     target_indices = recent.drop_duplicates("Bucket", keep="last").index.to_list()
     timestamps = frame["Timestamp"]
+    normal = DailyNormal(frame, (PRESSURE, HUMIDITY, TEMPERATURE))
     rows = []
     for index in target_indices:
         target = timestamps.iloc[index]
         start = timestamps.searchsorted(target - pd.Timedelta(hours=3, minutes=25))
         try:
-            rows.append(_history_row(calculate_storm_outlook(frame.iloc[start:index + 1])))
+            rows.append(_history_row(calculate_storm_outlook(frame.iloc[start:index + 1], normal)))
         except ValueError:
             continue
 
