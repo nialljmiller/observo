@@ -74,10 +74,33 @@ class EpaperPageTest(unittest.TestCase):
         self.assertEqual(self.draw(weather(), forecast()).getpixel((400, 5)), page.BLACK)
         self.assertEqual(self.draw(weather(), forecast(), timedelta(hours=1)).getpixel((400, 5)), page.RED)
 
-    def test_one_page_per_half_hour_and_retry_after_failure(self):
+    def add_photo(self, name="20261225_175500.jpg", size=(4056, 3040), colour=(120, 90, 60)):
+        (self.base / "images").mkdir(exist_ok=True)
+        page.Image.new("RGB", size, colour).save(self.base / "images" / name)
+
+    def test_photo_page(self):
+        self.assertIsNone(page.newest_photo(self.base))
+        self.add_photo("20261225_170000.jpg", colour=(0, 0, 200))
+        self.add_photo()
+        (self.base / "images" / "20261225_175900.jpg").write_bytes(b"half an upload")
+        (self.base / "images" / "latest.jpg").write_bytes(b"not a capture")
+        photo = page.newest_photo(self.base)            # the unreadable newest file is passed over
+        self.assertEqual(photo[0], datetime(2026, 12, 25, 17, 55, tzinfo=timezone.utc))
+        now = LAST.to_pydatetime()
+        for data, predictions in ((weather(), forecast()), (weather(-25), forecast(-25)), (weather(30), None)):
+            image = page.draw_photo_page(page.collect(data, predictions, self.base, TZ), photo, now, TZ)
+            self.assertEqual(image.size, (800, 480))
+            self.assertLessEqual({c for _, c in image.crop((640, 0, 800, 480)).getcolors()}, COLOURS)
+            self.assertEqual(image.getpixel((639, 479)), photo[1].getpixel((639, 479)))
+            self.assertEqual(image.getpixel((795, 3)), page.BLACK)
+        old = page.draw_photo_page(page.collect(weather(), None, self.base, TZ), photo, now + timedelta(minutes=16), TZ)
+        self.assertEqual(old.getpixel((795, 3)), page.RED)
+
+    def test_quarter_hours_alternate_and_failures_are_retried(self):
         sent = []
         start = datetime(2026, 12, 25, 18, 1, tzinfo=timezone.utc).timestamp()
         run = lambda minutes, send: page.update_epaper(weather(), forecast(), self.base, TZ, start + 60 * minutes, send)
+        shown = lambda: json.loads((self.base / page.STATE_FILE).read_text())["page"]
 
         def unreachable(png):
             raise OSError("display is off")
@@ -85,10 +108,19 @@ class EpaperPageTest(unittest.TestCase):
         with self.assertRaises(OSError):
             run(0, unreachable)
         self.assertTrue(run(6, sent.append))
+        self.assertEqual(shown(), "weather")
         self.assertFalse(run(12, sent.append))
-        self.assertFalse(run(28, sent.append))
-        self.assertTrue(run(30, sent.append))
-        self.assertEqual(len(sent), 2)
+        self.assertTrue(run(15, sent.append))
+        self.assertEqual(shown(), "weather")            # no photo yet
+        self.add_photo()
+        with self.assertRaises(OSError):
+            run(30, unreachable)
+        self.assertTrue(run(43, sent.append))
+        self.assertEqual(shown(), "photo")
+        self.assertFalse(run(44.5, sent.append))        # a new quarter hour, but too soon after the last
+        self.assertTrue(run(50, sent.append))
+        self.assertEqual(shown(), "weather")
+        self.assertEqual(len(sent), 4)
         self.assertTrue(sent[0].startswith(b"\x89PNG"))
 
     def test_watchdog_check_sends_only_when_uploads_stop(self):
@@ -101,7 +133,7 @@ class EpaperPageTest(unittest.TestCase):
         self.assertFalse(check(10))
         self.assertTrue(check(31))
         self.assertFalse(check(36))
-        self.assertTrue(check(61))
+        self.assertTrue(check(46))
         self.assertEqual(page.Image.open(page.io.BytesIO(sent[0])).getpixel((400, 5)), page.RED)
 
 

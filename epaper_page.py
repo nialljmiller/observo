@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Weather page for the six-colour ePaper display (800x480) on the home network.
 
-server_weather_processing.py calls update_epaper() on every run; the page is
-drawn and sent once per half hour (UPDATE_SECONDS). A display that is off or
+server_weather_processing.py calls update_epaper() on every run; a page is
+sent once per quarter hour (UPDATE_SECONDS), alternating between the weather
+page and the newest camera photo with the main values. A display that is off or
 unreachable is tried again on the next run and never affects other products.
 
 Processing runs only when new data arrives, so server_watchdog.py also calls
@@ -14,7 +15,7 @@ clear. Current values follow small_summary.html: the mean of Ambient_* over the
 last minute, uncorrected.
 
 By hand, from the uploaded files:
-  python epaper_page.py --out page.png      draw only
+  python epaper_page.py --out page.png      draw only (add --photo for the photo page)
   python epaper_page.py --send              draw and send now
   python epaper_page.py --if-stale          what the watchdog runs
 """
@@ -25,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -33,16 +35,18 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from storm_alerts import load_station_coordinates
 
 DISPLAY_URL = os.environ.get("EPAPER_URL", "http://epaper.local")
-UPDATE_SECONDS = 30 * 60
+UPDATE_SECONDS = 15 * 60
+MINIMUM_GAP_SECONDS = 180      # the panel maker advises at least this between refreshes
 SEND_TIMEOUT_SECONDS = 30
 PAGE_FILE = "epaper_page.png"
 STATE_FILE = ".epaper_state.json"
 UPLOAD_FILE = "weather_data.csv"
+PHOTO_NAME = re.compile(r"\d{8}_\d{6}\.jpg")     # capture time in UTC
 
 PAST_HOURS = 24
 STALE_AFTER = timedelta(minutes=20)
@@ -332,6 +336,74 @@ def draw_page(d, now, tz):
     return im
 
 
+def newest_photo(base_dir):
+    """(capture time, 640x480 image) of the newest readable camera photo, or None."""
+    folder = Path(base_dir) / "images"
+    try:
+        names = sorted(filter(PHOTO_NAME.fullmatch, os.listdir(folder)))[-3:]
+    except OSError:
+        return None
+    for name in reversed(names):
+        try:
+            taken = datetime.strptime(name[:15], "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
+            with Image.open(folder / name) as source:
+                source.draft("RGB", (1280, 960))
+                photo = ImageOps.fit(source.convert("RGB"), (640, 480), Image.Resampling.LANCZOS)
+            # Six colours swallow faint detail, so stretch the contrast and sharpen.
+            photo = ImageOps.autocontrast(photo, cutoff=1, preserve_tone=True)
+            return taken, photo.filter(ImageFilter.UnsharpMask(2, 150, 2))
+        except (OSError, ValueError) as exc:
+            logging.warning("ePaper page: cannot use photo %s: %s", name, exc)
+    return None
+
+
+def draw_photo_page(d, photo, now, tz):
+    """The whole 4:3 photo, and beside it temperature, humidity and their forecasts."""
+    taken, picture = photo
+    im = Image.new("RGB", (800, 480), WHITE)
+    im.paste(picture, (0, 0))
+    g = ImageDraw.Draw(im)
+    g.fontmode = "1"
+    text = lambda x, y, s, size, fill=BLACK, anchor="ls", heavy=False: g.text((x, y), s, fill=fill, font=_font(size, heavy), anchor=anchor)
+
+    def fitted(x, y, s, size, width, fill):
+        while _font(size, True).getlength(s) > width:
+            size -= 2
+        text(x, y, s, size, fill, heavy=True)
+
+    day_time = lambda t: f"{t.astimezone(tz).strftime('%a')} {_clock(t, tz)}"
+    if now - d["last"] > STALE_AFTER:
+        fill, title, detail = RED, "NO NEW DATA", f"since {day_time(d['last'])}"
+    elif now - taken > STALE_AFTER:
+        fill, title, detail = RED, "OLD PHOTO", day_time(taken)
+    else:
+        fill, title, detail = BLACK, now.astimezone(tz).strftime("%a %-d %b"), f"Photo {_clock(taken, tz)}"
+    g.rectangle((640, 0, 799, 53), fill=fill)
+    text(650, 23, title, 18, WHITE, heavy=True)
+    text(650, 44, detail, 16, WHITE)
+
+    g.rectangle((640, 54, 799, 183), fill=RED)
+    text(650, 77, "Temperature", 17, WHITE)
+    fitted(648, 135, _deg(d["t"], 1), 56, 146, WHITE)
+    text(650, 170, f"High {_deg(d['hi'])}  Low {_deg(d['lo'])}", 16, WHITE)
+
+    g.rectangle((640, 184, 799, 283), fill=BLUE)
+    text(650, 207, "Humidity", 17, WHITE)
+    fitted(648, 266, "–" if d["rh"] is None else f"{d['rh']:.0f}%", 56, 146, WHITE)
+
+    g.rectangle((640, 284, 799, 479), fill=YELLOW)
+    text(650, 307, "Forecast", 17)
+    rows = [f for h in FORECAST_HORIZONS for f in d["fc"] if f[1] == h]
+    if not rows:
+        text(650, 350, "Not available", 17)
+    for i, f in enumerate(rows):
+        y = 330 + i * 54
+        text(650, y, _clock(f[0], tz), 15)
+        text(650, y + 28, _deg(f[2]), 28, RED, heavy=True)
+        text(790, y + 28, "" if f[5] is None else f"{f[5]:.0f}%", 28, BLUE, "rs", True)
+    return im
+
+
 # ---------- updating ----------
 def _atomic_write(path, content):
     temporary = Path(f"{path}.tmp")
@@ -345,24 +417,34 @@ def send_page(png, url=DISPLAY_URL):
         return json.loads(reply.read()).get("result", "accepted")
 
 
-def _render(data, predictions, base_dir, tz, now):
+def _render(data, predictions, base_dir, tz, now, photo=None):
+    values = collect(data, predictions, base_dir, tz)
+    image = draw_photo_page(values, photo, now, tz) if photo else draw_page(values, now, tz)
     buffer = io.BytesIO()
-    draw_page(collect(data, predictions, base_dir, tz), now, tz).save(buffer, "PNG")
+    image.save(buffer, "PNG")
     return buffer.getvalue()
 
 
+def _due(state, now):
+    """True if nothing was sent in this quarter hour or in the last few minutes."""
+    return (state.get("slot") != int(now // UPDATE_SECONDS)
+            and not 0 <= now - state.get("sent_unix", 0) < MINIMUM_GAP_SECONDS)
+
+
 def update_epaper(data, predictions, base_dir, tz, now=None, send=send_page):
-    """Draw and send the page if none has been sent in the current half hour. True if sent."""
+    """Send the next page if one is due: weather and photo in turn. True if sent."""
     now = time.time() if now is None else now
-    state = Path(base_dir) / STATE_FILE
-    slot = int(now // UPDATE_SECONDS)
-    if _read_json(state).get("slot") == slot:
+    path = Path(base_dir) / STATE_FILE
+    state = _read_json(path)
+    if not _due(state, now):
         return False
-    png = _render(data, predictions, base_dir, tz, datetime.fromtimestamp(now, timezone.utc))
+    photo = newest_photo(base_dir) if state.get("page") == "weather" else None
+    png = _render(data, predictions, base_dir, tz, datetime.fromtimestamp(now, timezone.utc), photo)
     _atomic_write(Path(base_dir) / PAGE_FILE, png)
     result = send(png)       # a failure leaves the state unchanged, so the next run tries again
-    _atomic_write(state, json.dumps({"slot": slot, "sent_at": datetime.fromtimestamp(now, timezone.utc).isoformat()}).encode())
-    logging.info("ePaper display updated (%s)", result)
+    page = "photo" if photo else "weather"
+    _atomic_write(path, json.dumps({"slot": int(now // UPDATE_SECONDS), "sent_unix": now, "page": page}).encode())
+    logging.info("ePaper display updated: %s page (%s)", page, result)
     return True
 
 
@@ -373,12 +455,12 @@ def _load_uploaded(base):
 
 
 def update_if_stale(base_dir, tz, now=None, send=send_page):
-    """Send this half hour's page only if the station has stopped uploading. True if sent."""
+    """Send the next page only if the station has stopped uploading. True if sent."""
     now = time.time() if now is None else now
     base = Path(base_dir)
     if now - (base / UPLOAD_FILE).stat().st_mtime <= STALE_AFTER.total_seconds():
         return False
-    if _read_json(base / STATE_FILE).get("slot") == int(now // UPDATE_SECONDS):
+    if not _due(_read_json(base / STATE_FILE), now):
         return False
     return update_epaper(*_load_uploaded(base), base, tz, now, send)
 
@@ -387,15 +469,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default=str(Path(__file__).resolve().parent), help="weather station folder")
     parser.add_argument("--out", help="write the page to this PNG file")
+    parser.add_argument("--photo", action="store_true", help="the photo page instead of the weather page")
     parser.add_argument("--send", action="store_true", help="send the page to the display now")
-    parser.add_argument("--if-stale", action="store_true", help="send this half hour's page if uploads have stopped")
+    parser.add_argument("--if-stale", action="store_true", help="send the next page if uploads have stopped")
     options = parser.parse_args()
     base, tz = Path(options.base), ZoneInfo("America/New_York")
     if options.if_stale:
         logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
         update_if_stale(base, tz)
         return
-    png = _render(*_load_uploaded(base), base, tz, datetime.now(timezone.utc))
+    png = _render(*_load_uploaded(base), base, tz, datetime.now(timezone.utc),
+                  newest_photo(base) if options.photo else None)
     if options.out:
         Path(options.out).write_bytes(png)
     if options.send:
