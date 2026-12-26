@@ -3,7 +3,9 @@
 
 server_weather_processing.py calls update_epaper() on every run; a page is
 sent once per quarter hour (UPDATE_SECONDS), alternating between the weather
-page and the newest camera photo with the main values. A display that is off or
+page and a camera photo with the main values. The photo is the newest one; if an
+animal was detected in the last 24 hours, every other photo is the latest one
+with an animal, boxed and named. A display that is off or
 unreachable is tried again on the next run and never affects other products.
 
 Processing runs only when new data arrives, so server_watchdog.py also calls
@@ -15,7 +17,7 @@ clear. Current values follow small_summary.html: the mean of Ambient_* over the
 last minute, uncorrected.
 
 By hand, from the uploaded files:
-  python epaper_page.py --out page.png      draw only (add --photo for the photo page)
+  python epaper_page.py --out page.png      draw only (--photo or --animal for those pages)
   python epaper_page.py --send              draw and send now
   python epaper_page.py --if-stale          what the watchdog runs
 """
@@ -50,6 +52,7 @@ PHOTO_NAME = re.compile(r"\d{8}_\d{6}\.jpg")     # capture time in UTC
 
 PAST_HOURS = 24
 STALE_AFTER = timedelta(minutes=20)
+ANIMAL_MAX_AGE = timedelta(hours=24)
 FORECAST_HORIZONS = (60, 180, 300)
 BLACK, WHITE, RED = (0, 0, 0), (255, 255, 255), (255, 0, 0)
 BLUE, YELLOW, GREEN = (0, 0, 255), (255, 255, 0), (0, 255, 0)
@@ -336,8 +339,19 @@ def draw_page(d, now, tz):
     return im
 
 
+def _open_photo(path):
+    """The photo at 640x480, prepared for the panel, and its original size."""
+    with Image.open(path) as source:
+        size = source.size
+        source.draft("RGB", (1280, 960))
+        photo = ImageOps.fit(source.convert("RGB"), (640, 480), Image.Resampling.LANCZOS)
+    # Six colours swallow faint detail, so stretch the contrast and sharpen.
+    photo = ImageOps.autocontrast(photo, cutoff=1, preserve_tone=True)
+    return photo.filter(ImageFilter.UnsharpMask(2, 150, 2)), size
+
+
 def newest_photo(base_dir):
-    """(capture time, 640x480 image) of the newest readable camera photo, or None."""
+    """(capture time, image, None) of the newest readable camera photo, or None."""
     folder = Path(base_dir) / "images"
     try:
         names = sorted(filter(PHOTO_NAME.fullmatch, os.listdir(folder)))[-3:]
@@ -346,20 +360,52 @@ def newest_photo(base_dir):
     for name in reversed(names):
         try:
             taken = datetime.strptime(name[:15], "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
-            with Image.open(folder / name) as source:
-                source.draft("RGB", (1280, 960))
-                photo = ImageOps.fit(source.convert("RGB"), (640, 480), Image.Resampling.LANCZOS)
-            # Six colours swallow faint detail, so stretch the contrast and sharpen.
-            photo = ImageOps.autocontrast(photo, cutoff=1, preserve_tone=True)
-            return taken, photo.filter(ImageFilter.UnsharpMask(2, 150, 2))
+            return taken, _open_photo(folder / name)[0], None
         except (OSError, ValueError) as exc:
             logging.warning("ePaper page: cannot use photo %s: %s", name, exc)
     return None
 
 
+def _animal_name(animal):
+    return str(animal.get("species") or "animal").replace("_", " ").capitalize()
+
+
+def animal_photo(base_dir, now, max_age=ANIMAL_MAX_AGE):
+    """(capture time, image, animal) of the latest detection by bird_detection.py, or None."""
+    folder = Path(base_dir) / "images"
+    latest = _read_json(folder / "birds" / "latest_detection.json")
+    try:
+        if not latest.get("detections"):
+            return None
+        taken = _when(latest["timestamp"])
+        if max_age is not None and now - taken > max_age:
+            return None
+        name = Path(latest["filename"]).name
+        original = folder / name
+        picture, size = _open_photo(original if original.exists() else folder / "birds" / name)
+        # The gallery copy already has boxes and names, but far too small for this size.
+        g = ImageDraw.Draw(picture)
+        g.fontmode = "1"
+        for animal in latest["detections"]:
+            x0, y0, x1, y1 = (v * scale for v, scale in zip(animal["box"], (640 / size[0], 480 / size[1]) * 2))
+            for grow, colour in ((7, WHITE), (5, RED)):     # around the animal, not over it
+                g.rectangle((x0 - grow, y0 - grow, x1 + grow, y1 + grow), outline=colour, width=2 if colour == WHITE else 3)
+            sure = _number(animal.get("species_confidence")) or _number(animal.get("detector_confidence"))
+            label = _animal_name(animal) + (f" {sure:.0%}" if sure else "")
+            width = _font(15, True).getlength(label) + 10
+            left = min(max(0, x0 - 5), 639 - width)
+            top = y0 - 25 if y0 >= 25 else y1 + 5
+            g.rectangle((left, top, left + width, top + 20), fill=RED)
+            g.text((left + 5, top + 16), label, fill=WHITE, font=_font(15, True), anchor="ls")
+        return taken, picture, _animal_name(max(latest["detections"], key=lambda animal: animal.get("detector_confidence") or 0))
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        logging.warning("ePaper page: cannot use the latest animal photo: %s", exc)
+        return None
+
+
 def draw_photo_page(d, photo, now, tz):
     """The whole 4:3 photo, and beside it temperature, humidity and their forecasts."""
-    taken, picture = photo
+    taken, picture, animal = photo
     im = Image.new("RGB", (800, 480), WHITE)
     im.paste(picture, (0, 0))
     g = ImageDraw.Draw(im)
@@ -374,12 +420,14 @@ def draw_photo_page(d, photo, now, tz):
     day_time = lambda t: f"{t.astimezone(tz).strftime('%a')} {_clock(t, tz)}"
     if now - d["last"] > STALE_AFTER:
         fill, title, detail = RED, "NO NEW DATA", f"since {day_time(d['last'])}"
+    elif animal:
+        fill, title, detail = GREEN, animal, day_time(taken)
     elif now - taken > STALE_AFTER:
         fill, title, detail = RED, "OLD PHOTO", day_time(taken)
     else:
         fill, title, detail = BLACK, now.astimezone(tz).strftime("%a %-d %b"), f"Photo {_clock(taken, tz)}"
     g.rectangle((640, 0, 799, 53), fill=fill)
-    text(650, 23, title, 18, WHITE, heavy=True)
+    fitted(650, 23, title, 18, 142, WHITE)
     text(650, 44, detail, 16, WHITE)
 
     g.rectangle((640, 54, 799, 183), fill=RED)
@@ -432,19 +480,25 @@ def _due(state, now):
 
 
 def update_epaper(data, predictions, base_dir, tz, now=None, send=send_page):
-    """Send the next page if one is due: weather and photo in turn. True if sent."""
+    """Send the next page if one is due: weather, photo, weather, animal and so on. True if sent."""
     now = time.time() if now is None else now
     path = Path(base_dir) / STATE_FILE
     state = _read_json(path)
     if not _due(state, now):
         return False
-    photo = newest_photo(base_dir) if state.get("page") == "weather" else None
-    png = _render(data, predictions, base_dir, tz, datetime.fromtimestamp(now, timezone.utc), photo)
+    moment = datetime.fromtimestamp(now, timezone.utc)
+    photo, last_photo = None, state.get("last_photo")
+    if state.get("page") == "weather":
+        photo = (animal_photo(base_dir, moment) if last_photo == "newest" else None) or newest_photo(base_dir)
+    png = _render(data, predictions, base_dir, tz, moment, photo)
     _atomic_write(Path(base_dir) / PAGE_FILE, png)
     result = send(png)       # a failure leaves the state unchanged, so the next run tries again
     page = "photo" if photo else "weather"
-    _atomic_write(path, json.dumps({"slot": int(now // UPDATE_SECONDS), "sent_unix": now, "page": page}).encode())
-    logging.info("ePaper display updated: %s page (%s)", page, result)
+    if photo:
+        last_photo = "animal" if photo[2] else "newest"
+    _atomic_write(path, json.dumps({"slot": int(now // UPDATE_SECONDS), "sent_unix": now,
+                                    "page": page, "last_photo": last_photo}).encode())
+    logging.info("ePaper display updated: %s page (%s)", "animal photo" if photo and photo[2] else page, result)
     return True
 
 
@@ -470,6 +524,7 @@ def main():
     parser.add_argument("--base", default=str(Path(__file__).resolve().parent), help="weather station folder")
     parser.add_argument("--out", help="write the page to this PNG file")
     parser.add_argument("--photo", action="store_true", help="the photo page instead of the weather page")
+    parser.add_argument("--animal", action="store_true", help="the latest animal photo, however old")
     parser.add_argument("--send", action="store_true", help="send the page to the display now")
     parser.add_argument("--if-stale", action="store_true", help="send the next page if uploads have stopped")
     options = parser.parse_args()
@@ -478,8 +533,11 @@ def main():
         logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
         update_if_stale(base, tz)
         return
-    png = _render(*_load_uploaded(base), base, tz, datetime.now(timezone.utc),
-                  newest_photo(base) if options.photo else None)
+    now = datetime.now(timezone.utc)
+    photo = animal_photo(base, now, None) if options.animal else newest_photo(base) if options.photo else None
+    if photo is None and (options.animal or options.photo):
+        parser.error("no usable photo")
+    png = _render(*_load_uploaded(base), base, tz, now, photo)
     if options.out:
         Path(options.out).write_bytes(png)
     if options.send:

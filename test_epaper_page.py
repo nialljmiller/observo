@@ -96,6 +96,50 @@ class EpaperPageTest(unittest.TestCase):
         old = page.draw_photo_page(page.collect(weather(), None, self.base, TZ), photo, now + timedelta(minutes=16), TZ)
         self.assertEqual(old.getpixel((795, 3)), page.RED)
 
+    def add_animal(self, name="20261225_060000.jpg", **changes):
+        self.add_photo(name)
+        (self.base / "images" / "birds").mkdir(exist_ok=True)
+        record = {"filename": name, "timestamp": "2026-12-25T06:00:00+00:00",
+                  "detections": [{"species": "animal", "detector_confidence": .6, "box": [10, 10, 60, 60]},
+                                 {"species": "eastern_gray_squirrel", "detector_confidence": .9, "box": [2028, 1520, 2128, 1620]}]}
+        (self.base / "images" / "birds" / "latest_detection.json").write_text(json.dumps({**record, **changes}))
+
+    def test_animal_photo(self):
+        now = LAST.to_pydatetime()                      # 18:00, twelve hours after the animal
+        self.assertIsNone(page.animal_photo(self.base, now))
+        self.add_animal()
+        taken, picture, name = page.animal_photo(self.base, now)
+        self.assertEqual((name, taken.hour), ("Eastern gray squirrel", 6))
+        self.assertEqual(picture.getpixel((316, 245)), page.RED)
+        self.assertEqual(picture.getpixel((317, 217)), page.RED)                    # the name tag above it
+        self.assertNotIn(picture.getpixel((328, 248)), (page.RED, page.WHITE))     # the animal stays visible
+        image = page.draw_photo_page(page.collect(weather(), forecast(), self.base, TZ), (taken, picture, name), now, TZ)
+        self.assertEqual(image.getpixel((797, 3)), page.GREEN)
+        self.assertLessEqual({c for _, c in image.crop((640, 0, 800, 480)).getcolors()}, COLOURS)
+        self.assertIsNotNone(page.animal_photo(self.base, now + timedelta(hours=12)))
+        self.assertIsNone(page.animal_photo(self.base, now + timedelta(hours=12, minutes=1)))
+        for broken in ({"filename": "gone.jpg"}, {"detections": []}, {"detections": [{"box": None}]}, {"timestamp": "?"}):
+            self.add_animal(**broken)
+            self.assertIsNone(page.animal_photo(self.base, now))
+
+    def test_animal_takes_every_other_photo_page(self):
+        start, count = LAST.timestamp(), iter(range(100))
+
+        def pages(number):
+            shown = []
+            for _ in range(number):
+                self.assertTrue(page.update_epaper(weather(), None, self.base, TZ, start + 900 * next(count), lambda png: "ok"))
+                state = json.loads((self.base / page.STATE_FILE).read_text())
+                shown.append("A" if state["page"] == "weather" else {"newest": "B1", "animal": "B2"}[state["last_photo"]])
+            return shown
+
+        self.add_photo()
+        self.assertEqual(pages(4), ["A", "B1", "A", "B1"])
+        self.add_animal()
+        self.assertEqual(pages(8), ["A", "B2", "A", "B1"] * 2)
+        self.add_animal(timestamp="2026-12-20T06:00:00+00:00")
+        self.assertEqual(pages(4), ["A", "B1"] * 2)
+
     def test_quarter_hours_alternate_and_failures_are_retried(self):
         sent = []
         start = datetime(2026, 12, 25, 18, 1, tzinfo=timezone.utc).timestamp()
